@@ -1,0 +1,598 @@
+import { applyEasing, lerp } from '../engine/easing.js';
+import type {
+  CardHighlightStyle,
+  CardInstance,
+  LayoutRect,
+  MaeCanvasContext,
+  RenderConfig,
+  SpriteLoader,
+  StageState,
+  StepFrameSample,
+} from '../types/index.js';
+import {
+  drawModulePanel,
+  drawSharpRect,
+  drawSpellCard,
+  getFont,
+  getMonoFont,
+  lerpHexColor,
+  localizeLabel,
+  resolveTheme,
+} from './drawUtils.js';
+
+interface ZoneRects {
+  alwaysCast?: LayoutRect;
+  deck: LayoutRect;
+  hand: LayoutRect;
+  discarded: LayoutRect;
+}
+
+function computeZoneRects(inner: LayoutRect, hasAlwaysCast: boolean): ZoneRects {
+  const gap = 8;
+  const acW = hasAlwaysCast ? Math.min(130, Math.round(inner.width * 0.18)) : 0;
+  const remainW = inner.width - (hasAlwaysCast ? acW + gap : 0);
+  const colW = Math.floor((remainW - gap * 2) / 3);
+  const acX = inner.x + (colW + gap) * 2;
+  const deckX = hasAlwaysCast ? acX + acW + gap : acX;
+
+  return {
+    discarded: { x: inner.x, y: inner.y, width: colW, height: inner.height },
+    hand: { x: inner.x + colW + gap, y: inner.y, width: colW, height: inner.height },
+    alwaysCast: hasAlwaysCast
+      ? { x: acX, y: inner.y, width: acW, height: inner.height }
+      : undefined,
+    deck: { x: deckX, y: inner.y, width: colW, height: inner.height },
+  };
+}
+
+function getCardPositionInZone(
+  zoneRect: LayoutRect,
+  index: number,
+  cardSize: number,
+): { x: number; y: number } {
+  const padX = 8;
+  const topOffset = 26;
+  const stepX = cardSize + 6;
+  const cols = Math.max(1, Math.floor((zoneRect.width - padX * 2 + 6) / stepX));
+  const row = Math.floor(index / cols);
+  const col = index % cols;
+  return {
+    x: Math.round(zoneRect.x + padX + col * stepX),
+    y: Math.round(zoneRect.y + topOffset + row * (cardSize + 6)),
+  };
+}
+
+function drawZoneLane(
+  ctx: MaeCanvasContext,
+  rect: LayoutRect,
+  label: string,
+  cards: CardInstance[],
+  cardSize: number,
+  sprites: SpriteLoader | undefined,
+  config: RenderConfig,
+  accentColor: string,
+  options?: {
+    skipInstanceIds?: Set<number>;
+    postCards?: CardInstance[];
+    shiftT?: number;
+    showAlwaysCastBadge?: boolean;
+    showUsesBadge?: boolean;
+    resolveCardHighlight?: (card: CardInstance) => CardHighlightStyle | null;
+  },
+): void {
+  const theme = resolveTheme(config);
+  ctx.save();
+  drawSharpRect(ctx, rect.x, rect.y, rect.width, rect.height);
+  ctx.fillStyle = 'rgba(8, 11, 18, 0.85)';
+  ctx.fill();
+
+  // Sharp top indicator border
+  ctx.fillStyle = accentColor;
+  ctx.fillRect(Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), 2);
+
+  ctx.fillStyle = accentColor;
+  ctx.font = getFont(11, config, 'bold');
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(label, rect.x + 8, rect.y + 6);
+  const labelW = ctx.measureText(label).width;
+
+  const countToShow = options?.postCards ? options.postCards.length : cards.length;
+  ctx.fillStyle = theme.textPrimary;
+  ctx.font = getMonoFont(12, config, 'bold');
+  ctx.fillText(`(${countToShow})`, rect.x + 12 + labelW, rect.y + 6);
+
+  ctx.beginPath();
+  ctx.rect(rect.x + 2, rect.y + 22, rect.width - 4, rect.height - 24);
+  ctx.clip();
+
+  const postIndexById = new Map<number, number>();
+  if (options?.postCards) {
+    for (let j = 0; j < options.postCards.length; j++) {
+      postIndexById.set(options.postCards[j].instanceId, j);
+    }
+  }
+
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
+    if (options?.skipInstanceIds?.has(card.instanceId)) continue;
+    const fromPos = getCardPositionInZone(rect, i, cardSize);
+    let drawX = fromPos.x;
+    let drawY = fromPos.y;
+    if (options?.shiftT !== undefined && options.postCards) {
+      const targetIdx = postIndexById.get(card.instanceId);
+      if (targetIdx !== undefined && targetIdx !== i) {
+        const toPos = getCardPositionInZone(rect, targetIdx, cardSize);
+        drawX = Math.round(lerp(fromPos.x, toPos.x, options.shiftT));
+        drawY = Math.round(lerp(fromPos.y, toPos.y, options.shiftT));
+      }
+    }
+    if (drawY + cardSize > rect.y + rect.height + 4) continue;
+    const hl = options?.resolveCardHighlight?.(card) ?? null;
+    drawSpellCard(ctx, card, drawX, drawY, cardSize, sprites, config, {
+      highlightColor: hl?.color,
+      highlightAlpha: hl?.alpha,
+      highlightLineWidth: hl?.lineWidth,
+      showAlwaysCastBadge: options?.showAlwaysCastBadge,
+      showUsesBadge: options?.showUsesBadge,
+    });
+  }
+  ctx.restore();
+}
+
+function computeEphemeralTagAlpha(progress: number): number {
+  if (progress <= 0 || progress >= 0.96) return 0;
+  if (progress < 0.08) return progress / 0.08;
+  if (progress <= 0.80) return 1;
+  return Math.max(0, 1 - (progress - 0.80) / 0.16);
+}
+
+function drawFloatingCardTag(
+  ctx: MaeCanvasContext,
+  centerX: number,
+  topY: number,
+  text: string,
+  alpha: number,
+  config: RenderConfig,
+): void {
+  if (alpha <= 0.01) return;
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.font = getFont(11, config, 'bold');
+  const tw = ctx.measureText(text).width;
+  const padX = 8;
+  const tagW = Math.ceil(tw + padX * 2);
+  const tagH = 20;
+  const tagX = Math.round(centerX - tagW / 2);
+  const tagY = Math.round(topY);
+
+  drawSharpRect(ctx, tagX, tagY, tagW, tagH);
+  ctx.fillStyle = '#dc2626';
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, tagX + tagW / 2, tagY + tagH / 2);
+  ctx.restore();
+}
+
+function zoneHasIndexShift(pre: CardInstance[], post: CardInstance[], skipIds: Set<number>): boolean {
+  const postIdx = new Map<number, number>();
+  for (let i = 0; i < post.length; i++) {
+    postIdx.set(post[i].instanceId, i);
+  }
+  for (let i = 0; i < pre.length; i++) {
+    const c = pre[i];
+    if (skipIds.has(c.instanceId)) continue;
+    const nextIdx = postIdx.get(c.instanceId);
+    if (nextIdx !== undefined && nextIdx !== i) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getRestingCardHighlight(state: StageState, instanceId: number): CardHighlightStyle | null {
+  const stack = state.activeActionStack;
+  if (stack.length > 0) {
+    const topFrame = stack[stack.length - 1];
+    if (topFrame.instanceId !== undefined && topFrame.instanceId === instanceId) {
+      return { color: '#f97316', alpha: 1, lineWidth: 2.5 };
+    }
+    if (
+      stack.some(
+        (frame, idx) =>
+          idx < stack.length - 1 &&
+          frame.instanceId !== undefined &&
+          frame.instanceId === instanceId,
+      )
+    ) {
+      return { color: '#f97316', alpha: 0.28, lineWidth: 2 };
+    }
+  }
+  if (state.landingHighlight && state.landingHighlight.instanceId === instanceId) {
+    return {
+      color: state.landingHighlight.color,
+      alpha: state.landingHighlight.alpha,
+      lineWidth: state.landingHighlight.lineWidth,
+    };
+  }
+  return null;
+}
+
+function interpolateCardHighlight(
+  fromH: CardHighlightStyle | null,
+  toH: CardHighlightStyle | null,
+  t: number,
+): CardHighlightStyle | null {
+  const clamped = Math.max(0, Math.min(1, t));
+  if (!fromH && !toH) return null;
+  if (!fromH && toH) {
+    const alpha = toH.alpha * clamped;
+    return alpha <= 0.005 ? null : { color: toH.color, alpha, lineWidth: toH.lineWidth };
+  }
+  if (fromH && !toH) {
+    const alpha = fromH.alpha * (1 - clamped);
+    return alpha <= 0.005 ? null : { color: fromH.color, alpha, lineWidth: fromH.lineWidth };
+  }
+  const from = fromH!;
+  const to = toH!;
+  const alpha = lerp(from.alpha, to.alpha, clamped);
+  if (alpha <= 0.005) return null;
+  return {
+    color: lerpHexColor(from.color, to.color, clamped),
+    alpha,
+    lineWidth: lerp(from.lineWidth, to.lineWidth, clamped),
+  };
+}
+
+export function renderDeckFlowModule(
+  ctx: MaeCanvasContext,
+  rect: LayoutRect,
+  sample: StepFrameSample,
+  config: RenderConfig,
+  sprites?: SpriteLoader,
+  overlays?: Array<() => void>,
+): void {
+  const theme = resolveTheme(config);
+  const title = localizeLabel(config.locale, '牌堆流转视图 (Discard / Hand / Deck)', 'Deck Flow (Discard / Hand / Deck)');
+  const inner = drawModulePanel(ctx, rect, title, config, '#4ade80');
+  const state = sample.completed ? sample.postState : sample.preState;
+  const post = sample.postState;
+  const hasAC = state.alwaysCasts.length > 0 || post.alwaysCasts.length > 0;
+  const zones = computeZoneRects(inner, hasAC);
+  // Strict integer multiple of Noita's 20x20 card frame (40px = 2x, 60px = 3x)
+  const cardScale = inner.height >= 300 ? 3 : inner.height >= 100 ? 2 : 1;
+  const cardSize = cardScale * 20;
+
+  const highlightT = sample.completed ? 1 : applyEasing(sample.progress, sample.easing);
+  const resolveZoneHighlight = (card: CardInstance): CardHighlightStyle | null =>
+    interpolateCardHighlight(
+      getRestingCardHighlight(sample.preState, card.instanceId),
+      getRestingCardHighlight(sample.postState, card.instanceId),
+      highlightT,
+    );
+
+  let flyingCard: CardInstance | null = null;
+  let fromPos: { x: number; y: number } | null = null;
+  let toPos: { x: number; y: number } | null = null;
+  let flightHighlight: CardHighlightStyle | null = null;
+  let isWrap = false;
+  let rejectShake = false;
+  let rejectReason: 'mana' | 'uses' | null = null;
+  const skipInstanceIds = new Set<number>();
+  const destroyingCards: Array<{ card: CardInstance; startPos: { x: number; y: number } }> = [];
+
+  if (!sample.completed && sample.progress < 1) {
+    const t = applyEasing(sample.progress, sample.easing);
+    for (const op of sample.activeOps) {
+      if (op.type === 'add_always_cast') {
+        const card = op.payload.card as CardInstance | undefined;
+        if (card) {
+          flyingCard = { ...card, isAlwaysCast: true };
+          const acIdx = Math.max(
+            0,
+            sample.preState.alwaysCasts.findIndex((c) => c.actionId === card.actionId),
+          );
+          const srcRect = zones.alwaysCast ?? zones.deck;
+          fromPos = getCardPositionInZone(srcRect, acIdx, cardSize);
+          const foundDst = post.hand.findIndex((c) => c.instanceId === card.instanceId);
+          const resolvedDstIdx = foundDst >= 0 ? foundDst : Math.max(0, post.hand.length - 1);
+          toPos = getCardPositionInZone(zones.hand, resolvedDstIdx, cardSize);
+          flightHighlight = {
+            color: op.highlightColor ?? theme.accentAlwaysCast,
+            alpha: 1,
+            lineWidth: 2.5,
+          };
+        }
+      } else if (op.type === 'draw_spell') {
+        const fromIdx = Number(op.payload.fromIndex ?? 0);
+        const toZone = (op.payload.toZone as 'hand' | 'discarded') ?? 'hand';
+        const card = sample.preState.deck[fromIdx];
+        if (card) {
+          flyingCard = card;
+          skipInstanceIds.add(card.instanceId);
+          fromPos = getCardPositionInZone(zones.deck, fromIdx, cardSize);
+          const targetRect = toZone === 'hand' ? zones.hand : zones.discarded;
+          const targetIdx = Math.max(0, (toZone === 'hand' ? post.hand.length : post.discarded.length) - 1);
+          toPos = getCardPositionInZone(targetRect, targetIdx, cardSize);
+          if (toZone === 'hand') {
+            flightHighlight = {
+              color: op.highlightColor ?? '#38bdf8',
+              alpha: 1,
+              lineWidth: 2.5,
+            };
+          } else {
+            flightHighlight = null;
+          }
+        }
+      } else if (op.type === 'move_card') {
+        const fZone = op.payload.fromZone as keyof ZoneRects;
+        const tZone = op.payload.toZone as keyof ZoneRects;
+        const fIdx = Number(op.payload.fromIndex ?? 0);
+        const list =
+          fZone === 'deck'
+            ? sample.preState.deck
+            : fZone === 'hand'
+              ? sample.preState.hand
+              : sample.preState.discarded;
+        const card = list[fIdx];
+        const srcRect = zones[fZone] ?? zones.deck;
+        const dstRect = zones[tZone] ?? zones.discarded;
+        if (card) {
+          flyingCard = card;
+          skipInstanceIds.add(card.instanceId);
+          fromPos = getCardPositionInZone(srcRect, fIdx, cardSize);
+          const dstList =
+            tZone === 'deck' ? post.deck : tZone === 'hand' ? post.hand : post.discarded;
+          const dstIdx = Math.max(0, dstList.findIndex((c) => c.instanceId === card.instanceId));
+          toPos = getCardPositionInZone(dstRect, dstIdx, cardSize);
+          isWrap = Boolean(op.payload.isWrap);
+          const isDrawMove =
+            typeof op.payload.isDraw === 'boolean'
+              ? op.payload.isDraw
+              : fZone === 'deck' && tZone === 'hand';
+          if (isDrawMove) {
+            flightHighlight = {
+              color: op.highlightColor ?? '#38bdf8',
+              alpha: 1,
+              lineWidth: 2.5,
+            };
+          } else {
+            flightHighlight = null;
+          }
+        }
+      } else if (op.type === 'reject_card') {
+        const fIdx = Number(op.payload.fromIndex ?? 0);
+        const card = sample.preState.deck[fIdx];
+        if (card) {
+          flyingCard = card;
+          skipInstanceIds.add(card.instanceId);
+          fromPos = getCardPositionInZone(zones.deck, fIdx, cardSize);
+          toPos = getCardPositionInZone(zones.discarded, Math.max(0, post.discarded.length - 1), cardSize);
+          rejectShake = true;
+          rejectReason = op.payload.reason === 'uses' ? 'uses' : 'mana';
+          flightHighlight = {
+            color: op.highlightColor ?? '#f87171',
+            alpha: 1,
+            lineWidth: 2.5,
+          };
+        }
+      } else if (op.type === 'remove_always_cast' || op.type === 'remove_depleted_card') {
+        const targetId = typeof op.payload.instanceId === 'number' ? op.payload.instanceId : undefined;
+        let idx =
+          targetId !== undefined
+            ? sample.preState.hand.findIndex((c) => c.instanceId === targetId)
+            : -1;
+        if (idx < 0) {
+          idx = sample.preState.hand.findIndex((c) =>
+            op.type === 'remove_always_cast' ? c.isAlwaysCast : c.usesRemaining === 0 && !c.isAlwaysCast,
+          );
+        }
+        if (idx >= 0) {
+          const card = sample.preState.hand[idx];
+          skipInstanceIds.add(card.instanceId);
+          destroyingCards.push({
+            card,
+            startPos: getCardPositionInZone(zones.hand, idx, cardSize),
+          });
+        }
+      }
+    }
+
+    const hasBackfill =
+      zoneHasIndexShift(sample.preState.deck, post.deck, skipInstanceIds) ||
+      zoneHasIndexShift(sample.preState.hand, post.hand, skipInstanceIds) ||
+      zoneHasIndexShift(sample.preState.discarded, post.discarded, skipInstanceIds);
+
+    if ((flyingCard && fromPos && toPos) || destroyingCards.length > 0 || hasBackfill) {
+      if (zones.alwaysCast) {
+        drawZoneLane(
+          ctx,
+          zones.alwaysCast,
+          localizeLabel(config.locale, '始终施放', 'Always Cast'),
+          sample.preState.alwaysCasts,
+          cardSize,
+          sprites,
+          config,
+          theme.accentAlwaysCast,
+          { showAlwaysCastBadge: false, showUsesBadge: false },
+        );
+      }
+      drawZoneLane(
+        ctx,
+        zones.deck,
+        localizeLabel(config.locale, '牌库 Deck', 'Deck'),
+        sample.preState.deck,
+        cardSize,
+        sprites,
+        config,
+        '#4ade80',
+        { skipInstanceIds, postCards: post.deck, shiftT: t, resolveCardHighlight: resolveZoneHighlight },
+      );
+      drawZoneLane(
+        ctx,
+        zones.hand,
+        localizeLabel(config.locale, '手牌 Hand', 'Hand'),
+        sample.preState.hand,
+        cardSize,
+        sprites,
+        config,
+        '#38bdf8',
+        { skipInstanceIds, postCards: post.hand, shiftT: t, resolveCardHighlight: resolveZoneHighlight },
+      );
+      drawZoneLane(
+        ctx,
+        zones.discarded,
+        localizeLabel(config.locale, '弃牌 Discard', 'Discard'),
+        sample.preState.discarded,
+        cardSize,
+        sprites,
+        config,
+        '#fb923c',
+        { skipInstanceIds, postCards: post.discarded, shiftT: t, resolveCardHighlight: resolveZoneHighlight },
+      );
+
+      // Gentle upward float and fade-out for normally destroyed Always Cast copies
+      for (const item of destroyingCards) {
+        const risePx = Math.round(t * Math.max(24, Math.round(cardSize * 0.7)));
+        const fadeAlpha = Math.max(0, 1 - t);
+        drawSpellCard(
+          ctx,
+          item.card,
+          item.startPos.x,
+          item.startPos.y - risePx,
+          cardSize,
+          sprites,
+          config,
+          { alpha: fadeAlpha },
+        );
+      }
+
+      if (flyingCard && fromPos && toPos) {
+        // Complete mana rejection flight by 0.65 so the ephemeral tag holds clearly before fading out
+        const flightT =
+          rejectReason === 'mana'
+            ? applyEasing(Math.min(1, sample.progress / 0.65), sample.easing)
+            : t;
+        const arcLift = isWrap ? -34 : -18;
+        const shakeX = rejectShake
+          ? Math.sin(Math.min(1, sample.progress / 0.65) * Math.PI * 6) *
+            5 *
+            Math.max(0, 1 - sample.progress / 0.65)
+          : 0;
+        const cx = lerp(fromPos.x, toPos.x, 0.5);
+        const cy = Math.min(fromPos.y, toPos.y) + arcLift;
+        const u = 1 - flightT;
+        const curX = u * u * fromPos.x + 2 * u * flightT * cx + flightT * flightT * toPos.x + shakeX;
+        const curY = u * u * fromPos.y + 2 * u * flightT * cy + flightT * flightT * toPos.y;
+        const drawX = Math.round(curX);
+        const drawY = Math.round(curY);
+
+        const flashUsesRed =
+          rejectReason === 'uses' ? Math.abs(Math.sin(sample.progress * Math.PI * 4)) : 0;
+
+        let resolvedFlightHl: CardHighlightStyle | null = null;
+        const preCardHl = getRestingCardHighlight(sample.preState, flyingCard.instanceId);
+        if (rejectReason !== null && flightHighlight) {
+          if (sample.progress < 0.15) {
+            resolvedFlightHl = interpolateCardHighlight(preCardHl, flightHighlight, sample.progress / 0.15);
+          } else if (sample.progress <= 0.80) {
+            resolvedFlightHl = flightHighlight;
+          } else if (sample.progress < 0.96) {
+            resolvedFlightHl = interpolateCardHighlight(
+              flightHighlight,
+              null,
+              (sample.progress - 0.80) / 0.16,
+            );
+          } else {
+            resolvedFlightHl = null;
+          }
+        } else if (flightHighlight) {
+          const enterT = applyEasing(Math.min(1, sample.progress / 0.35), 'easeOutQuad');
+          resolvedFlightHl = interpolateCardHighlight(preCardHl, flightHighlight, enterT);
+        } else {
+          resolvedFlightHl = resolveZoneHighlight(flyingCard);
+        }
+
+        drawSpellCard(ctx, flyingCard, drawX, drawY, cardSize, sprites, config, {
+          highlightColor: resolvedFlightHl?.color,
+          highlightAlpha: resolvedFlightHl?.alpha,
+          highlightLineWidth: resolvedFlightHl?.lineWidth,
+          flashUsesRed,
+        });
+
+        if (rejectReason === 'mana') {
+          const tagAlpha = computeEphemeralTagAlpha(sample.progress);
+          const settleY = sample.progress > 0.80 ? Math.round(((sample.progress - 0.80) / 0.16) * 4) : 0;
+          const tagText = localizeLabel(config.locale, '法力不足！', 'Not enough mana!');
+          const drawTag = () =>
+            drawFloatingCardTag(
+              ctx,
+              drawX + cardSize / 2,
+              drawY + cardSize + 6 + settleY,
+              tagText,
+              tagAlpha,
+              config,
+            );
+          if (overlays) {
+            overlays.push(drawTag);
+          } else {
+            drawTag();
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  // Non-flight / completed state render (with smooth highlight fade/morph when progressing across steps)
+  const displayState = sample.completed ? sample.postState : sample.preState;
+  if (zones.alwaysCast) {
+    drawZoneLane(
+      ctx,
+      zones.alwaysCast,
+      localizeLabel(config.locale, '始终施放', 'Always Cast'),
+      displayState.alwaysCasts,
+      cardSize,
+      sprites,
+      config,
+      theme.accentAlwaysCast,
+      { showAlwaysCastBadge: false, showUsesBadge: false },
+    );
+  }
+  drawZoneLane(
+    ctx,
+    zones.deck,
+    localizeLabel(config.locale, '牌库 Deck', 'Deck'),
+    displayState.deck,
+    cardSize,
+    sprites,
+    config,
+    '#4ade80',
+    { resolveCardHighlight: resolveZoneHighlight },
+  );
+  drawZoneLane(
+    ctx,
+    zones.hand,
+    localizeLabel(config.locale, '手牌 Hand', 'Hand'),
+    displayState.hand,
+    cardSize,
+    sprites,
+    config,
+    '#38bdf8',
+    { resolveCardHighlight: resolveZoneHighlight },
+  );
+  drawZoneLane(
+    ctx,
+    zones.discarded,
+    localizeLabel(config.locale, '弃牌 Discard', 'Discard'),
+    displayState.discarded,
+    cardSize,
+    sprites,
+    config,
+    '#fb923c',
+    { resolveCardHighlight: resolveZoneHighlight },
+  );
+}

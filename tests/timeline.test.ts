@@ -1,0 +1,1044 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyStepOpsToState,
+  buildSceneTimeline,
+  compileWandTrace,
+  computeEvalStackScroll,
+  computeEvalTreeScrollY,
+  computeModuleLayouts,
+  CONFUSION_FALLBACK_SPRITE,
+  createDefaultRenderConfig,
+  createInitialStageState,
+  defineScene,
+  flattenCompressedTreeRows,
+  formatCompressedTreeText,
+  measureCompressedTreeCanvas,
+  NOLLA_FALLBACK_SPRITE,
+  opAddAlwaysCast,
+  opRemoveAlwaysCast,
+  renderFrame,
+  renderFullCompressedTree,
+  resolveAssetPaths,
+  resolveProjectileIconInfo,
+  simulateWand,
+  TranslationStore,
+  type CastStateSnapshot,
+  type CompressedTreeNode,
+  type MaeCanvasContext,
+  type StepFrameSample,
+} from '../src/index.js';
+
+function createMockCanvasContext(width = 1280, height = 720): {
+  ctx: MaeCanvasContext;
+  calls: string[];
+  fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string }>;
+  fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string }>;
+  strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number }>;
+} {
+  const calls: string[] = [];
+  const fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string }> = [];
+  const fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string }> = [];
+  const strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number }> = [];
+  const stateStack: Array<{
+    fillStyle: string;
+    strokeStyle: string;
+    lineWidth: number;
+    globalAlpha: number;
+  }> = [];
+  const ctx: MaeCanvasContext = {
+    canvas: { width, height },
+    fillStyle: '#000',
+    strokeStyle: '#000',
+    lineWidth: 1,
+    font: '12px sans-serif',
+    textAlign: 'left',
+    textBaseline: 'top',
+    globalAlpha: 1,
+    imageSmoothingEnabled: true,
+    setLineDash: () => {},
+    save: () => {
+      calls.push('save');
+      stateStack.push({
+        fillStyle: String(ctx.fillStyle),
+        strokeStyle: String(ctx.strokeStyle),
+        lineWidth: ctx.lineWidth,
+        globalAlpha: ctx.globalAlpha,
+      });
+    },
+    restore: () => {
+      calls.push('restore');
+      const prev = stateStack.pop();
+      if (prev) {
+        ctx.fillStyle = prev.fillStyle;
+        ctx.strokeStyle = prev.strokeStyle;
+        ctx.lineWidth = prev.lineWidth;
+        ctx.globalAlpha = prev.globalAlpha;
+      }
+    },
+    translate: () => {},
+    scale: () => {},
+    beginPath: () => {},
+    closePath: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    bezierCurveTo: () => {},
+    quadraticCurveTo: () => {},
+    arc: () => {},
+    rect: () => {},
+    roundRect: () => {},
+    clip: () => {},
+    fill: () => {
+      calls.push('fill');
+      fills.push({ kind: 'fill', fillStyle: String(ctx.fillStyle) });
+    },
+    stroke: () => {
+      calls.push('stroke');
+      strokes.push({
+        strokeStyle: String(ctx.strokeStyle),
+        lineWidth: ctx.lineWidth,
+        globalAlpha: ctx.globalAlpha,
+      });
+    },
+    clearRect: () => calls.push('clearRect'),
+    fillRect: () => {
+      calls.push('fillRect');
+      fills.push({ kind: 'fillRect', fillStyle: String(ctx.fillStyle) });
+    },
+    strokeRect: () => calls.push('strokeRect'),
+    fillText: (text: string, x: number, y: number) => {
+      calls.push(`text:${text}`);
+      fillTexts.push({ text, x, y, fillStyle: String(ctx.fillStyle) });
+    },
+    measureText: (text: string) => ({ width: text.length * 7 }),
+    drawImage: () => calls.push('drawImage'),
+  };
+  return { ctx, calls, fills, fillTexts, strokes };
+}
+
+describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
+  it('executes standalone defineScene with drawSpell, parallel, and integer step snapping', async () => {
+    const scene = defineScene(async (ctx) => {
+      ctx.stage.setVisibleModules(['deckFlow', 'evalTree']);
+      ctx.stage.initDeck(['BURST_3', 'DAMAGE', 'LIGHT_BULLET']);
+
+      await ctx.anim.growTreeNode({
+        rowId: 'cast_1',
+        parentRowId: null,
+        actionId: 'CAST_ROOT',
+        edgeType: 'root',
+      });
+
+      await ctx.anim.parallel(
+        ctx.anim.drawSpell({ fromIndex: 0 }),
+        ctx.anim.growTreeNode({
+          rowId: 'n1',
+          parentRowId: 'cast_1',
+          actionId: 'BURST_3',
+          edgeType: 'draw',
+        }),
+      );
+
+      await ctx.anim.discardHand();
+      await ctx.anim.wrapDiscardToDeck();
+    });
+
+    const timeline = await buildSceneTimeline(scene, { pacing: 'normal' });
+    expect(timeline.totalSteps).toBe(4);
+
+    // Step 0: initial deck has 3 cards
+    const s0 = timeline.getStepCompletedState(0);
+    expect(s0.deck.length).toBe(3);
+    expect(s0.hand.length).toBe(0);
+
+    // Step 2: parallel drew BURST_3 AND grew tree node n1
+    const s2 = timeline.getStepCompletedState(2);
+    expect(s2.deck.length).toBe(2);
+    expect(s2.hand.map((c) => c.actionId)).toEqual(['BURST_3']);
+    expect(s2.compressedTrees[0].children[0].actionId).toBe('BURST_3');
+
+    // Step 4: wrapped discard back to deck
+    const s4 = timeline.getStepCompletedState(4);
+    expect(s4.discarded.length).toBe(0);
+    expect(s4.deck.length).toBe(3);
+
+    // Frame plan strictly maps step range [2, 3]
+    const plan = timeline.getFramePlanForRange(2, 3, 60);
+    expect(plan.length).toBeGreaterThan(10);
+    expect(plan.every((p) => p.stepIndex === 2 || p.stepIndex === 3)).toBe(true);
+  });
+
+  it('compiles a real wand trace with user hooks and renders 1..5 module combinations', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        spells: [{ id: 'DIVIDE_4' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1 },
+    );
+
+    let hookTriggered = 0;
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['deckFlow', 'evalTree', 'castState', 'projectiles', 'envParams'],
+        hooks: {
+          afterEvent: async (ev) => {
+            if (ev.type === 'cast_done') {
+              hookTriggered += 1;
+              await ctx.anim.focusRegion('evalTree', { scale: 1.1 });
+              await ctx.anim.resetCamera();
+            }
+          },
+        },
+      });
+    });
+
+    expect(hookTriggered).toBe(1);
+    expect(timeline.totalSteps).toBeGreaterThan(trace.totalSteps);
+
+    const sample = timeline.evaluateStepFrame(Math.max(1, timeline.totalSteps - 2), 0.5);
+
+    // Test responsive layouts for 1, 2, 3, 4, 5 modules + manual override
+    for (const count of [1, 2, 3, 4, 5] as const) {
+      const allMods = ['deckFlow', 'evalTree', 'castState', 'projectiles', 'envParams'] as const;
+      const subset = allMods.slice(0, count);
+      const layouts = computeModuleLayouts(1280, 720, [...subset], {
+        evalTree: { x: '10%', width: 500 },
+      });
+      for (const m of subset) {
+        expect(layouts[m]).toBeDefined();
+        expect(layouts[m]!.width).toBeGreaterThan(0);
+        expect(layouts[m]!.height).toBeGreaterThan(0);
+      }
+
+      const { ctx, calls } = createMockCanvasContext(1280, 720);
+      const cfg = createDefaultRenderConfig({
+        modules: [...subset],
+        background: count === 1 ? 'transparent' : '#0f1117',
+      });
+      renderFrame(ctx, { ...sample, postState: { ...sample.postState, visibleModules: [...subset] } }, cfg, {
+        totalSteps: timeline.totalSteps,
+      });
+      if (count === 1) {
+        expect(calls).toContain('clearRect');
+      } else {
+        expect(calls).toContain('fillRect');
+      }
+      expect(calls.some((c) => c.startsWith('text:'))).toBe(true);
+    }
+  });
+
+  it('centers active row in EvalTree viewport and exports full compressed tree (PNG & text)', () => {
+    const children: CompressedTreeNode[] = Array.from({ length: 20 }, (_, i) => ({
+      rowId: `r${i + 1}`,
+      parentRowId: 'cast_1',
+      actionId: 'LIGHT_BULLET',
+      castNumber: 1,
+      edgeType: 'divide',
+      repeatCount: i === 5 ? 10 : 1,
+      stepIndices: [i + 2],
+      signature: `sig_${i}`,
+      children: [],
+    }));
+    const trees: CompressedTreeNode[] = [
+      {
+        rowId: 'cast_1',
+        parentRowId: null,
+        actionId: 'CAST_ROOT',
+        castNumber: 1,
+        edgeType: 'root',
+        repeatCount: 1,
+        stepIndices: [1],
+        signature: 'cast_1',
+        children,
+      },
+    ];
+
+    const rows = flattenCompressedTreeRows(trees);
+    const rowHeight = 26;
+    const viewportHeight = 200;
+    // Row 10 center = 10 * 26 + 13 = 273; centered scrollY = 273 - 100 = 173
+    const scrollY = computeEvalTreeScrollY(rows, 'r10', viewportHeight, rowHeight);
+    expect(scrollY).toBe(173);
+
+    // Compressed text formatting
+    const txt = formatCompressedTreeText(trees, { locale: 'zh-cn', truncated: true });
+    expect(txt).toContain('× 10');
+    expect(txt).toContain('截断');
+
+    // Full compressed tree render (transparent + solid)
+    const metrics = measureCompressedTreeCanvas(trees, { truncated: true });
+    expect(metrics.rows.length).toBe(21);
+    expect(metrics.height).toBeGreaterThan(600);
+
+    const mockTrans = createMockCanvasContext(metrics.width, metrics.height);
+    renderFullCompressedTree(mockTrans.ctx, trees, { background: 'transparent', truncated: true });
+    expect(mockTrans.calls).toContain('clearRect');
+    expect(mockTrans.calls.some((c) => c.includes('× 10'))).toBe(true);
+
+    const mockSolid = createMockCanvasContext(metrics.width, metrics.height);
+    renderFullCompressedTree(mockSolid.ctx, trees, { background: '#111827' });
+    expect(mockSolid.calls).toContain('fillRect');
+  });
+
+  it('animates always-cast fly-in, ephemeral mana/uses rejection tags, backfill, and AC fade-out', async () => {
+    const baseAc = {
+      instanceId: 1,
+      actionId: 'MANA_REDUCE',
+      deckIndex: 0,
+      usesRemaining: -1,
+      isAlwaysCast: true,
+      sprite: '',
+      type: 2,
+      mana: -30,
+    };
+    const state0 = createInitialStageState({
+      alwaysCasts: [baseAc],
+      hand: [
+        { ...baseAc, instanceId: 50 },
+        { ...baseAc, instanceId: 51 },
+      ],
+    });
+    const afterTargetedRemove = applyStepOpsToState(
+      state0,
+      [opRemoveAlwaysCast(0, 51, 'MANA_REDUCE')],
+      1,
+    );
+    expect(afterTargetedRemove.hand.map((c) => c.instanceId)).toEqual([50]);
+    expect(afterTargetedRemove.alwaysCasts).toHaveLength(1);
+
+    const afterAddAc = applyStepOpsToState(
+      createInitialStageState({ alwaysCasts: [baseAc] }),
+      [opAddAlwaysCast('MANA_REDUCE', 60, baseAc)],
+      1,
+    );
+    expect(afterAddAc.alwaysCasts).toHaveLength(1);
+    expect(afterAddAc.hand.map((c) => c.instanceId)).toEqual([60]);
+
+    const scene = defineScene(async (ctx) => {
+      ctx.stage.setVisibleModules(['deckFlow', 'castState']);
+      ctx.stage.setWandMeta({ manaMax: 100 });
+      ctx.stage.initDeck(
+        [
+          { instanceId: 2, actionId: 'NUKE_GIGA', deckIndex: 0, usesRemaining: 0, isAlwaysCast: false, sprite: '', type: 0, mana: 500 },
+          { instanceId: 3, actionId: 'RESET', deckIndex: 1, usesRemaining: -1, isAlwaysCast: false, sprite: '', type: 6, mana: 20 },
+          { instanceId: 4, actionId: 'LIGHT_BULLET', deckIndex: 2, usesRemaining: -1, isAlwaysCast: false, sprite: '', type: 0, mana: 10 },
+        ],
+        [baseAc],
+      );
+      await ctx.anim.parallel(
+        ctx.anim.addAlwaysCast({ actionId: 'MANA_REDUCE', instanceId: 50 }),
+        ctx.anim.setMana({ mana: 130, manaMax: 100 }),
+      );
+      await ctx.anim.rejectCard({ fromIndex: 0, reason: 'uses', actionId: 'NUKE_GIGA' });
+      await ctx.anim.rejectCard({ fromIndex: 0, reason: 'mana', actionId: 'RESET' });
+      await ctx.anim.removeAlwaysCast({ index: 0 });
+    });
+
+    const timeline = await buildSceneTimeline(scene, { pacing: 'normal' });
+    const acAdded = timeline.getStepCompletedState(1);
+    expect(acAdded.alwaysCasts).toHaveLength(1);
+    expect(acAdded.hand.map((c) => c.instanceId)).toEqual([50]);
+
+    const acRemoved = timeline.getStepCompletedState(4);
+    expect(acRemoved.hand).toHaveLength(0);
+    expect(acRemoved.alwaysCasts).toHaveLength(1);
+
+    const cfgZh = createDefaultRenderConfig({ modules: ['deckFlow', 'castState'], locale: 'zh-cn' });
+    const cfgEn = createDefaultRenderConfig({ modules: ['deckFlow', 'castState'], locale: 'en' });
+
+    // AC badge: NOT drawn when AC card is only inside Always Cast lane (step 0 & step 4), drawn once when copied to Hand (step 1)
+    const mockStep0 = createMockCanvasContext();
+    renderFrame(mockStep0.ctx, timeline.evaluateStepFrame(0, 1), cfgEn);
+    expect(mockStep0.fillTexts.some((t) => t.text === 'AC')).toBe(false);
+    expect(mockStep0.fillTexts.some((t) => t.text === '∞')).toBe(false);
+
+    const mockStep1Done = createMockCanvasContext();
+    renderFrame(mockStep1Done.ctx, timeline.evaluateStepFrame(1, 1), cfgEn);
+    const acBadges = mockStep1Done.fillTexts.filter((t) => t.text === 'AC');
+    expect(acBadges).toHaveLength(1);
+    expect(mockStep1Done.fillTexts.some((t) => t.text === '∞')).toBe(false);
+    expect(mockStep1Done.fills.some((f) => f.fillStyle === '#2dd4bf')).toBe(true);
+
+    const mockStep4Done = createMockCanvasContext();
+    renderFrame(mockStep4Done.ctx, timeline.evaluateStepFrame(4, 1), cfgEn);
+    expect(mockStep4Done.fillTexts.some((t) => t.text === 'AC')).toBe(false);
+
+    // Mana bar interpolates mid-step and flashes white-to-blue on overcap (100 -> 130 / 100)
+    const midManaSurge = timeline.evaluateStepFrame(1, 0.5);
+    const mockSurge = createMockCanvasContext();
+    renderFrame(mockSurge.ctx, midManaSurge, cfgZh);
+    const manaCall = mockSurge.calls.find((c) => c.startsWith('text:MANA: '));
+    expect(manaCall).toBeDefined();
+    const interpolatedMana = Number(manaCall!.match(/MANA:\s*(\d+)/)?.[1]);
+    expect(interpolatedMana).toBeGreaterThan(100);
+    expect(interpolatedMana).toBeLessThan(130);
+
+    // 0-use card emits no "用光了！" tag
+    const midUses = timeline.evaluateStepFrame(2, 0.45);
+    const mockUses = createMockCanvasContext();
+    renderFrame(mockUses.ctx, midUses, cfgZh);
+    expect(mockUses.calls).not.toContain('text:用光了！');
+    expect(mockUses.calls).not.toContain('text:Out of uses!');
+
+    // Mana rejection: hard-blink red flash (ON at 0.10/0.70, OFF at 0.25) with no rgba smooth blend
+    const mockManaOn = createMockCanvasContext();
+    renderFrame(mockManaOn.ctx, timeline.evaluateStepFrame(3, 0.10), cfgZh);
+    expect(mockManaOn.fills.some((f) => f.fillStyle === '#dc2626')).toBe(true);
+    expect(mockManaOn.fills.some((f) => f.fillStyle === '#ef4444')).toBe(true);
+    expect(mockManaOn.fills.some((f) => f.fillStyle.startsWith('rgba(220, 38, 38'))).toBe(false);
+
+    const mockManaOff = createMockCanvasContext();
+    renderFrame(mockManaOff.ctx, timeline.evaluateStepFrame(3, 0.25), cfgZh);
+    expect(mockManaOff.fills.some((f) => f.fillStyle === '#ef4444')).toBe(false);
+    expect(mockManaOff.fills.some((f) => f.fillStyle === '#2563eb')).toBe(true);
+
+    // Mana rejection tag holds longer (both 0.45 and 0.75) and disappears cleanly before completion (0.97)
+    const midMana = timeline.evaluateStepFrame(3, 0.45);
+    const mockMana = createMockCanvasContext();
+    renderFrame(mockMana.ctx, midMana, cfgZh);
+    expect(mockMana.calls).toContain('text:法力不足！');
+
+    // Verify overlay pass order + exact card centering (Discard slot 1 centers at x = 98)
+    const mockManaEnOverlay = createMockCanvasContext();
+    renderFrame(mockManaEnOverlay.ctx, timeline.evaluateStepFrame(3, 0.75), cfgEn);
+    const tagIdx = mockManaEnOverlay.fillTexts.findIndex((t) => t.text === 'Not enough mana!');
+    expect(tagIdx).toBe(mockManaEnOverlay.fillTexts.length - 1);
+    expect(mockManaEnOverlay.fillTexts[tagIdx].x).toBe(98);
+
+    // Also verify unclamped centering on Discard slot 0 (center x = 52, tag left = -12 < border x = 24)
+    const slot0RejectTimeline = await buildSceneTimeline(async (ctx) => {
+      ctx.stage.setVisibleModules(['deckFlow', 'castState']);
+      ctx.stage.initDeck([
+        { instanceId: 10, actionId: 'RESET', deckIndex: 0, usesRemaining: -1, isAlwaysCast: false, sprite: '', type: 6, mana: 20 },
+      ]);
+      await ctx.anim.rejectCard({ fromIndex: 0, reason: 'mana', actionId: 'RESET' });
+    });
+    const mockSlot0 = createMockCanvasContext();
+    renderFrame(mockSlot0.ctx, slot0RejectTimeline.evaluateStepFrame(1, 0.75), cfgEn);
+    const slot0TagIdx = mockSlot0.fillTexts.findIndex((t) => t.text === 'Not enough mana!');
+    expect(slot0TagIdx).toBe(mockSlot0.fillTexts.length - 1);
+    expect(mockSlot0.fillTexts[slot0TagIdx].x).toBe(52);
+
+    const holdMana = timeline.evaluateStepFrame(3, 0.75);
+    const mockHoldMana = createMockCanvasContext();
+    renderFrame(mockHoldMana.ctx, holdMana, cfgZh);
+    expect(mockHoldMana.calls).toContain('text:法力不足！');
+
+    const lateMana = timeline.evaluateStepFrame(3, 0.97);
+    const mockLateMana = createMockCanvasContext();
+    renderFrame(mockLateMana.ctx, lateMana, cfgZh);
+    expect(mockLateMana.calls).not.toContain('text:法力不足！');
+
+    const midAcDestroy = timeline.evaluateStepFrame(4, 0.45);
+    const mockAcDestroy = createMockCanvasContext();
+    renderFrame(mockAcDestroy.ctx, midAcDestroy, cfgZh);
+    expect(mockAcDestroy.calls.length).toBeGreaterThan(0);
+  });
+
+  it('emits depleted_card_remove and removes 0-use NUKE_GIGA from hand so StageState matches Lua at Cast #7 end', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        castDelay: 10,
+        reloadTime: 20,
+        manaMax: 100,
+        manaChargeSpeed: 1000,
+        capacity: 3,
+        alwaysCasts: [{ id: 'MANA_REDUCE', isAlwaysCast: true }],
+        spells: [{ id: 'BURST_2' }, { id: 'NUKE_GIGA' }, { id: 'RESET' }],
+      },
+      {},
+      { maxSteps: 600, maxCasts: 10 },
+    );
+
+    const depletedEv = trace.events.find(
+      (ev) => ev.type === 'depleted_card_remove' && ev.info.actionId === 'NUKE_GIGA',
+    );
+    expect(depletedEv).toBeDefined();
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, { modules: ['deckFlow'], pacing: 'normal', speed: 1 });
+    });
+
+    const luaFinal = trace.events[trace.events.length - 1];
+    const stageFinal = timeline.getStepCompletedState(timeline.totalSteps);
+    expect(luaFinal.hand).toEqual([]);
+    expect(stageFinal.hand).toEqual([]);
+    expect(stageFinal.discarded).toEqual([]);
+    expect(stageFinal.deck.map((c) => c.actionId)).toEqual(['BURST_2', 'RESET']);
+  });
+
+  it('omits non-draw lavender highlights and smoothly fades/morphs blue & orange call-stack highlights', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 500,
+        spells: [{ id: 'BURST_2' }, { id: 'MANA_REDUCE' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxSteps: 200, maxCasts: 1 },
+    );
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, { modules: ['deckFlow'], pacing: 'normal', speed: 1 });
+    });
+
+    const cfg = createDefaultRenderConfig({ modules: ['deckFlow'], locale: 'en' });
+    const steps = timeline.getSteps();
+
+    // 1. Draw move (deck -> hand) fades in smoothly and holds full-brightness blue #38bdf8
+    const drawMoveStep = steps.find(
+      (s) =>
+        s.sourceEvent?.type === 'card_move' &&
+        s.sourceEvent.info.source === 'deck' &&
+        s.sourceEvent.info.dest === 'hand',
+    );
+    expect(drawMoveStep).toBeDefined();
+    const mockDrawFadeIn = createMockCanvasContext();
+    renderFrame(mockDrawFadeIn.ctx, timeline.evaluateStepFrame(drawMoveStep!.stepIndex, 0.1), cfg);
+    expect(
+      mockDrawFadeIn.strokes.some(
+        (st) => st.strokeStyle === '#38bdf8' && st.globalAlpha > 0 && st.globalAlpha < 1,
+      ),
+    ).toBe(true);
+
+    const mockDraw = createMockCanvasContext();
+    renderFrame(mockDraw.ctx, timeline.evaluateStepFrame(drawMoveStep!.stepIndex, 0.5), cfg);
+    expect(
+      mockDraw.strokes.some((st) => st.strokeStyle === '#38bdf8' && st.globalAlpha === 1 && st.lineWidth === 2.5),
+    ).toBe(true);
+
+    // 2. Non-draw move (hand -> discarded) has NO pale lavender highlight (and no stray card highlight when stack is empty)
+    const discardMoveStep = steps.find(
+      (s) =>
+        s.sourceEvent?.type === 'card_move' &&
+        s.sourceEvent.info.source === 'hand' &&
+        s.sourceEvent.info.dest === 'discarded',
+    );
+    expect(discardMoveStep).toBeDefined();
+    const mockDiscard = createMockCanvasContext();
+    renderFrame(mockDiscard.ctx, timeline.evaluateStepFrame(discardMoveStep!.stepIndex, 0.5), cfg);
+    expect(mockDiscard.strokes.some((st) => st.strokeStyle === '#c4b5fd')).toBe(false);
+    expect(mockDiscard.strokes.some((st) => st.strokeStyle === '#38bdf8')).toBe(false);
+    expect(mockDiscard.strokes.some((st) => st.strokeStyle === '#f97316')).toBe(false);
+
+    // 3. Smooth color transition blue (#38bdf8) -> orange (#f97316) on BURST_2 action_start, plus nested stack & fade-out
+    const burstStart = steps.find(
+      (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'BURST_2',
+    );
+    const bulletStart = steps.find(
+      (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
+    );
+    const bulletEnd = steps.find(
+      (s) => s.sourceEvent?.type === 'action_end' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
+    );
+    const burstEnd = steps.find(
+      (s) => s.sourceEvent?.type === 'action_end' && s.sourceEvent.info.actionId === 'BURST_2',
+    );
+    expect(burstStart).toBeDefined();
+    expect(bulletStart).toBeDefined();
+    expect(bulletEnd).toBeDefined();
+    expect(burstEnd).toBeDefined();
+
+    // Mid-transition during BURST_2 action_start: stroke color smoothly interpolates between #38bdf8 and #f97316
+    const mockMorph = createMockCanvasContext();
+    renderFrame(mockMorph.ctx, timeline.evaluateStepFrame(burstStart!.stepIndex, 0.5), cfg);
+    const cardMorphStrokes = mockMorph.strokes.filter(
+      (st) =>
+        st.lineWidth === 2.5 &&
+        st.strokeStyle !== '#4ade80' &&
+        st.strokeStyle !== '#38bdf8' &&
+        st.strokeStyle !== '#f97316',
+    );
+    expect(cardMorphStrokes.length).toBeGreaterThanOrEqual(1);
+
+    // Outer BURST_2 active alone at completion -> 1 full-brightness orange stroke
+    const sBurstStart = timeline.getStepCompletedState(burstStart!.stepIndex);
+    expect(sBurstStart.activeActionStack.map((f) => f.actionId)).toEqual(['BURST_2']);
+    const mockOuterOnly = createMockCanvasContext();
+    renderFrame(mockOuterOnly.ctx, timeline.evaluateStepFrame(burstStart!.stepIndex, 1), cfg);
+    const outerOrange = mockOuterOnly.strokes.filter((st) => st.strokeStyle === '#f97316');
+    expect(outerOrange.filter((st) => st.globalAlpha === 1)).toHaveLength(1);
+    expect(outerOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(0);
+
+    // Inner LIGHT_BULLET active while BURST_2 and MANA_REDUCE still open -> newest is 1.0, outer 2 are dimmed (0.28)
+    const sBulletStart = timeline.getStepCompletedState(bulletStart!.stepIndex);
+    expect(sBulletStart.activeActionStack.map((f) => f.actionId)).toEqual([
+      'BURST_2',
+      'MANA_REDUCE',
+      'LIGHT_BULLET',
+    ]);
+    const mockNested = createMockCanvasContext();
+    renderFrame(mockNested.ctx, timeline.evaluateStepFrame(bulletStart!.stepIndex, 1), cfg);
+    const nestedOrange = mockNested.strokes.filter((st) => st.strokeStyle === '#f97316');
+    expect(nestedOrange.filter((st) => st.globalAlpha === 1)).toHaveLength(1);
+    expect(nestedOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(2);
+
+    // After LIGHT_BULLET ends, MANA_REDUCE returns to top with full-brightness 1.0 and BURST_2 stays dimmed (0.28)
+    const sBulletEnd = timeline.getStepCompletedState(bulletEnd!.stepIndex);
+    expect(sBulletEnd.activeActionStack.map((f) => f.actionId)).toEqual(['BURST_2', 'MANA_REDUCE']);
+    const mockBackToOuter = createMockCanvasContext();
+    renderFrame(mockBackToOuter.ctx, timeline.evaluateStepFrame(bulletEnd!.stepIndex, 1), cfg);
+    const backOrange = mockBackToOuter.strokes.filter((st) => st.strokeStyle === '#f97316');
+    expect(backOrange.filter((st) => st.globalAlpha === 1)).toHaveLength(1);
+    expect(backOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(1);
+
+    // Mid-transition during BURST_2 action_end: orange frame smoothly fades out (0 < alpha < 1)
+    const mockFadeOut = createMockCanvasContext();
+    renderFrame(mockFadeOut.ctx, timeline.evaluateStepFrame(burstEnd!.stepIndex, 0.5), cfg);
+    const fadeOutOrange = mockFadeOut.strokes.filter((st) => st.strokeStyle === '#f97316');
+    expect(fadeOutOrange.some((st) => st.globalAlpha > 0 && st.globalAlpha < 1)).toBe(true);
+
+    // After BURST_2 ends, stack is empty -> 0 orange strokes
+    const sBurstEnd = timeline.getStepCompletedState(burstEnd!.stepIndex);
+    expect(sBurstEnd.activeActionStack).toEqual([]);
+    const mockEmpty = createMockCanvasContext();
+    renderFrame(mockEmpty.ctx, timeline.evaluateStepFrame(burstEnd!.stepIndex, 1), cfg);
+    expect(mockEmpty.strokes.filter((st) => st.strokeStyle === '#f97316')).toHaveLength(0);
+
+    // 4. Verify fade-in & outer dim transition via GAMMA -> LIGHT_BULLET (no prior blue landing frame on LIGHT_BULLET)
+    const gammaTrace = await simulateWand(
+      { actionsPerRound: 1, shuffleDeckWhenEmpty: false, manaMax: 500, spells: [{ id: 'GAMMA' }, { id: 'LIGHT_BULLET' }] },
+      {},
+      { maxSteps: 100, maxCasts: 1 },
+    );
+    const gammaTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, gammaTrace, { modules: ['deckFlow'], pacing: 'normal', speed: 1 });
+    });
+    const innerStart = gammaTl.getSteps().find(
+      (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
+    );
+    expect(innerStart).toBeDefined();
+    const mockInnerFadeIn = createMockCanvasContext();
+    renderFrame(mockInnerFadeIn.ctx, gammaTl.evaluateStepFrame(innerStart!.stepIndex, 0.5), cfg);
+    const innerFadingOranges = mockInnerFadeIn.strokes.filter((st) => st.strokeStyle === '#f97316');
+    expect(innerFadingOranges.length).toBe(2);
+    expect(innerFadingOranges.every((st) => st.globalAlpha > 0.28 && st.globalAlpha < 1)).toBe(true);
+  });
+
+  it('resolves projectile XML sprites with nolla/confusion fallbacks and renders live tree + collapsed summary with ellipsis', async () => {
+    const paths = resolveAssetPaths();
+
+    const lightBullet = resolveProjectileIconInfo('data/entities/projectiles/deck/light_bullet.xml', paths);
+    expect(lightBullet.isProjectile).toBe(true);
+    expect(lightBullet.spritePath).toBe('data/projectiles_gfx/spark.png');
+    expect(lightBullet.animations?.length).toBeGreaterThan(0);
+
+    const tentacle = resolveProjectileIconInfo('data/entities/projectiles/deck/tentacle.xml', paths);
+    expect(tentacle.isProjectile).toBe(true);
+    expect(tentacle.spritePath).toBe('data/entities/projectiles/tentacle/tentacle_0.png');
+
+    const bomb = resolveProjectileIconInfo('data/entities/projectiles/bomb.xml', paths);
+    expect(bomb.isProjectile).toBe(true);
+    expect(bomb.spritePath).toBe('data/items_gfx/bomb.png');
+
+    const powerdigger = resolveProjectileIconInfo('data/entities/projectiles/deck/powerdigger.xml', paths);
+    expect(powerdigger.isProjectile).toBe(true);
+    expect(powerdigger.spritePath).toBe(NOLLA_FALLBACK_SPRITE);
+
+    const airBullet = resolveProjectileIconInfo('data/entities/projectiles/deck/light_bullet_air.xml', paths);
+    expect(airBullet.isProjectile).toBe(true);
+    expect(airBullet.spritePath).toBe(NOLLA_FALLBACK_SPRITE);
+
+    const worm = resolveProjectileIconInfo('data/entities/animals/worm_big.xml', paths);
+    expect(worm.isProjectile).toBe(false);
+    expect(worm.spritePath).toBe(CONFUSION_FALLBACK_SPRITE);
+
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 10000,
+        capacity: 13,
+        spells: [
+          { id: 'LIGHT_BULLET_TRIGGER' },
+          { id: 'BURST_2' },
+          { id: 'PIPE_BOMB' },
+          { id: 'ADD_TRIGGER' },
+          { id: 'LIGHT_SHOT' },
+          { id: 'FREEZE_FIELD' },
+          { id: 'BURST_4' },
+          { id: 'TENTACLE' },
+          { id: 'BOMB' },
+          { id: 'ADD_TIMER' },
+          { id: 'WORM_RAIN' },
+          { id: 'POWERDIGGER' },
+          { id: 'LASER_EMITTER' },
+        ],
+      },
+      {},
+      { maxSteps: 500, maxCasts: 3 },
+    );
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, { modules: ['projectiles'], pacing: 'normal', speed: 1 });
+    });
+
+    const steps = timeline.getSteps();
+    const firstProjAdd = steps.find(
+      (s) =>
+        s.sourceEvent?.type === 'projectile_add' &&
+        String(s.sourceEvent.info.entityFilename).includes('light_bullet.xml'),
+    );
+    expect(firstProjAdd).toBeDefined();
+
+    // Live update before cast_done: activeRootGroupId is open and already holds light_bullet.xml
+    const liveState1 = timeline.getStepCompletedState(firstProjAdd!.stepIndex);
+    expect(liveState1.activeRootGroupId).toBe('g1');
+    expect(liveState1.projectileGroups[0].projectiles).toEqual([
+      'data/entities/projectiles/deck/light_bullet.xml',
+    ]);
+
+    // Deep nested live update on powerdigger.xml -> 4-level hierarchy g1 -> g2 -> g3 -> g4
+    const diggerProjAdd = steps.find(
+      (s) =>
+        s.sourceEvent?.type === 'projectile_add' &&
+        String(s.sourceEvent.info.entityFilename).includes('powerdigger.xml'),
+    );
+    expect(diggerProjAdd).toBeDefined();
+    const liveStateDeep = timeline.getStepCompletedState(diggerProjAdd!.stepIndex);
+    expect(liveStateDeep.activeRootGroupId).toBe('g1');
+    expect(liveStateDeep.activeProjectileGroupId).toBe('g4');
+    const g4 = liveStateDeep.projectileGroups[0].children[0].children[0].children[0];
+    expect(g4.groupId).toBe('g4');
+    expect(g4.triggerType).toBe('timer');
+    expect(g4.parentProjectile).toBe('data/entities/animals/worm_big.xml');
+    expect(g4.projectiles).toEqual(['data/entities/projectiles/deck/powerdigger.xml']);
+
+    // Expanded active tree renders @ cast, #0 root block index, #1.. child indices, and trigger badges (TRG / TMR 20f)
+    const wideCfg = createDefaultRenderConfig({ modules: ['projectiles'], locale: 'en' });
+    const mockExpanded = createMockCanvasContext(1280, 720);
+    renderFrame(mockExpanded.ctx, timeline.evaluateStepFrame(diggerProjAdd!.stepIndex, 1), wideCfg);
+    expect(mockExpanded.fillTexts.some((t) => t.text === 'ROOT')).toBe(true);
+    expect(mockExpanded.fillTexts.some((t) => t.text === '@1')).toBe(true);
+    expect(mockExpanded.fillTexts.some((t) => t.text === '#0')).toBe(true);
+    expect(mockExpanded.fillTexts.some((t) => t.text === '#1')).toBe(true);
+    expect(mockExpanded.fillTexts.some((t) => t.text === 'TRG')).toBe(true);
+    expect(mockExpanded.fillTexts.some((t) => t.text === 'TMR 20f')).toBe(true);
+    expect(mockExpanded.fillTexts.some((t) => t.text === '→')).toBe(true);
+
+    // At cast_done: root collapses (activeRootGroupId = null), shows @1 without #0, aggregated summary fits 1 line and emits '...' when narrow
+    const endState = timeline.getStepCompletedState(timeline.totalSteps);
+    expect(endState.activeRootGroupId).toBeNull();
+    const narrowCfg = createDefaultRenderConfig({
+      width: 420,
+      height: 360,
+      modules: ['projectiles'],
+      locale: 'en',
+    });
+    const mockCollapsedNarrow = createMockCanvasContext(420, 360);
+    renderFrame(mockCollapsedNarrow.ctx, timeline.evaluateStepFrame(timeline.totalSteps, 1), narrowCfg);
+    expect(mockCollapsedNarrow.fillTexts.some((t) => t.text === '@1')).toBe(true);
+    expect(mockCollapsedNarrow.fillTexts.some((t) => t.text === '#0')).toBe(false);
+    expect(mockCollapsedNarrow.fillTexts.some((t) => t.text === 'TRG')).toBe(false);
+    expect(mockCollapsedNarrow.fillTexts.some((t) => t.text === '...')).toBe(true);
+  });
+
+  it('uses @ for cast numbers globally and renders dual-scope Cast State & Stats with truncating extra_entities', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 1000,
+        spells: [
+          { id: 'PINGPONG_PATH' },
+          { id: 'LIGHT_BULLET_TRIGGER' },
+          { id: 'NOLLA' },
+          { id: 'SPITTER' },
+        ],
+      },
+      {},
+      { maxSteps: 200, maxCasts: 1 },
+    );
+
+    const treeText = formatCompressedTreeText(trace.compressedTrees, { locale: 'en' });
+    expect(treeText).toContain('Cast @1');
+    expect(treeText).not.toContain('Cast #1');
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['evalTree', 'castState', 'projectiles'],
+        pacing: 'normal',
+        speed: 1,
+      });
+    });
+
+    const nollaDoneStep = timeline.getSteps().find(
+      (s) => s.sourceEvent?.type === 'action_end' && s.sourceEvent.info.actionId === 'NOLLA',
+    );
+    expect(nollaDoneStep).toBeDefined();
+
+    const cfg = createDefaultRenderConfig({
+      width: 1280,
+      height: 720,
+      modules: ['evalTree', 'castState', 'projectiles'],
+      locale: 'en',
+    });
+    const mock = createMockCanvasContext(1280, 720);
+    renderFrame(mock.ctx, timeline.evaluateStepFrame(nollaDoneStep!.stepIndex, 1), cfg, {
+      totalSteps: timeline.totalSteps,
+    });
+
+    const texts = mock.fillTexts.map((t) => t.text);
+    // Header & EvalTree use @1; Current block uses #1; MANA and Recharge share top strip
+    expect(texts).toContain('@1');
+    expect(texts).toContain('Recharge');
+    expect(texts.some((t) => t.startsWith('MANA:'))).toBe(true);
+    expect(texts).toContain('#1');
+    expect(texts).toContain('pingpong_path');
+    expect(texts).toContain('nolla');
+
+    // Synthetic long extra_entities entry truncates ID with '...' while keeping '× 7' visible
+    const baseState = createInitialStageState({
+      castNumber: 1,
+      mana: 320,
+      manaMax: 500,
+      reloadTime: 20,
+      currentBlockIndex: 1,
+      visibleModules: ['castState'],
+    });
+    const sampleCastState: CastStateSnapshot = {
+      ...trace.events[0].castState,
+      shot_type: 'trigger',
+      extra_entities: {
+        extremely_long_custom_modifier_entity_name_that_must_truncate_cleanly: 7,
+      },
+      extra_entities_list: [
+        {
+          id: 'extremely_long_custom_modifier_entity_name_that_must_truncate_cleanly',
+          count: 7,
+        },
+      ],
+      last_extra_entity: 'extremely_long_custom_modifier_entity_name_that_must_truncate_cleanly',
+    };
+    const stateWithLongExtra = {
+      ...baseState,
+      rootCastState: trace.events[0].castState,
+      castState: sampleCastState,
+    };
+    const syntheticSample: StepFrameSample = {
+      stepIndex: 1,
+      progress: 1,
+      completed: true,
+      preState: stateWithLongExtra,
+      postState: stateWithLongExtra,
+      activeOps: [],
+      easing: 'linear',
+    };
+    const mockNarrowCs = createMockCanvasContext(640, 360);
+    renderFrame(
+      mockNarrowCs.ctx,
+      syntheticSample,
+      createDefaultRenderConfig({ width: 640, height: 360, modules: ['castState'], locale: 'en' }),
+    );
+    const csTexts = mockNarrowCs.fillTexts.map((t) => t.text);
+    expect(csTexts).toContain('× 7');
+    expect(csTexts.some((t) => t.startsWith('extremely_') && t.endsWith('...'))).toBe(true);
+  });
+
+  it('animates 0.5s cast_wait with blue Cast Delay / orange Recharge indicator and mana interpolation', async () => {
+    // 1. Blue Cast Delay wait + NextCast env chip
+    const delayTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        castDelay: 24,
+        reloadTime: 10,
+        manaMax: 200,
+        manaChargeSpeed: 20,
+        spells: [{ id: 'SLOW_BULLET' }, { id: 'SLOW_BULLET' }],
+      },
+      { nextCastDelay: 30 },
+      { maxCasts: 2 },
+    );
+
+    const delayTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, delayTrace, {
+        modules: ['castState', 'envParams'],
+        pacing: 'detailed',
+        speed: 1,
+      });
+    });
+
+    const delayWaitStep = delayTl.getSteps().find((s) => s.sourceEvent?.type === 'cast_wait');
+    expect(delayWaitStep).toBeDefined();
+    expect(delayWaitStep!.durationSec).toBe(0.5);
+
+    const mockDelay = createMockCanvasContext(1280, 720);
+    renderFrame(
+      mockDelay.ctx,
+      delayTl.evaluateStepFrame(delayWaitStep!.stepIndex, 0.5),
+      createDefaultRenderConfig({ width: 1280, height: 720, modules: ['castState', 'envParams'], locale: 'en' }),
+    );
+    expect(mockDelay.fills.some((f) => f.fillStyle === '#2563eb')).toBe(true);
+    expect(mockDelay.fillTexts.some((t) => t.text === 'Cast Delay')).toBe(true);
+    expect(mockDelay.fillTexts.some((t) => t.text === '30f +30f (1.00s)')).toBe(true);
+    expect(mockDelay.fillTexts.some((t) => t.text === 'MANA: 180 / 200')).toBe(true);
+    expect(mockDelay.fillTexts.some((t) => t.text === '30f')).toBe(true); // NextCast chip
+
+    // 2. Orange Recharge wait when reloaded && reloadTime > castDelay
+    const rechargeTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        castDelay: 4,
+        reloadTime: 40,
+        manaMax: 200,
+        manaChargeSpeed: 20,
+        spells: [{ id: 'SLOW_BULLET' }],
+      },
+      { nextCastDelay: 20 },
+      { maxCasts: 2, stopOnReload: false },
+    );
+
+    const rechargeTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, rechargeTrace, {
+        modules: ['castState'],
+        pacing: 'fast',
+        speed: 1,
+      });
+    });
+
+    const rechargeWaitStep = rechargeTl.getSteps().find((s) => s.sourceEvent?.type === 'cast_wait');
+    expect(rechargeWaitStep).toBeDefined();
+    expect(rechargeWaitStep!.durationSec).toBe(0.5);
+
+    const mockRecharge = createMockCanvasContext(1280, 720);
+    renderFrame(
+      mockRecharge.ctx,
+      rechargeTl.evaluateStepFrame(rechargeWaitStep!.stepIndex, 1),
+      createDefaultRenderConfig({ width: 1280, height: 720, modules: ['castState'], locale: 'en' }),
+    );
+    expect(mockRecharge.fills.some((f) => f.fillStyle === '#ea580c')).toBe(true);
+    expect(mockRecharge.fillTexts.some((t) => t.text === '40f +20f (1.00s)')).toBe(true);
+    expect(mockRecharge.fillTexts.some((t) => t.text === 'MANA: 190 / 200')).toBe(true);
+  });
+
+  it('positions Eval Stack right of Eval Tree, keeps top pinned on scroll, and animates downward push & upward pop', async () => {
+    const layouts = computeModuleLayouts(1920, 1080, [
+      'deckFlow',
+      'evalTree',
+      'evalStack',
+      'castState',
+      'projectiles',
+      'envParams',
+    ]);
+    expect(layouts.evalStack).toBeDefined();
+    expect(layouts.evalStack!.x).toBeGreaterThan(layouts.evalTree!.x + layouts.evalTree!.width);
+    expect(layouts.evalStack!.width).toBeLessThan(layouts.evalTree!.width);
+    expect(layouts.evalStack!.y).toBe(layouts.evalTree!.y);
+    expect(layouts.evalStack!.height).toBe(layouts.evalTree!.height);
+    expect(layouts.castState!.x).toBeGreaterThan(layouts.evalStack!.x + layouts.evalStack!.width);
+
+    expect(computeEvalStackScroll(2, 400, 60, 24, 6)).toBe(0);
+    expect(computeEvalStackScroll(12, 400, 60, 24, 6)).toBe(12 * 60 - (400 - 24 - 6));
+
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 500,
+        spells: [{ id: 'GAMMA' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxSteps: 100, maxCasts: 1 },
+    );
+
+    const tl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['evalStack'],
+        pacing: 'normal',
+        speed: 1,
+      });
+    });
+
+    const steps = tl.getSteps();
+    const pushInner = steps.find(
+      (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
+    );
+    const popInner = steps.find(
+      (s) => s.sourceEvent?.type === 'action_end' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
+    );
+    expect(pushInner).toBeDefined();
+    expect(popInner).toBeDefined();
+
+    const cfg = createDefaultRenderConfig({ width: 480, height: 640, modules: ['evalStack'], locale: 'en' });
+    const translations = new TranslationStore();
+
+    // Push: no spell name rendered, downward movement (y increases), fading in (alpha increases 0 -> 1)
+    const mockPushEarly = createMockCanvasContext(480, 640);
+    renderFrame(mockPushEarly.ctx, tl.evaluateStepFrame(pushInner!.stepIndex, 0.25), cfg, { translations });
+    const mockPushLate = createMockCanvasContext(480, 640);
+    renderFrame(mockPushLate.ctx, tl.evaluateStepFrame(pushInner!.stepIndex, 0.75), cfg, { translations });
+
+    expect(mockPushEarly.fillTexts.some((t) => t.text === 'Spark Bolt')).toBe(false);
+    const earlyLblPush = mockPushEarly.fillTexts.filter((t) => t.text === '2').at(-1);
+    const lateLblPush = mockPushLate.fillTexts.filter((t) => t.text === '2').at(-1);
+    expect(earlyLblPush).toBeDefined();
+    expect(lateLblPush).toBeDefined();
+    expect(lateLblPush!.y).toBeGreaterThan(earlyLblPush!.y);
+
+    const earlyAlphaPush = mockPushEarly.strokes.find(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5,
+    )?.globalAlpha;
+    const lateAlphaPush = mockPushLate.strokes.find(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5,
+    )?.globalAlpha;
+    expect(earlyAlphaPush).toBeGreaterThan(0);
+    expect(lateAlphaPush).toBeGreaterThan(earlyAlphaPush!);
+    expect(lateAlphaPush).toBeLessThan(1);
+
+    // Pop: upward movement (y decreases) and fading out (alpha decreases 1 -> 0)
+    const mockPopEarly = createMockCanvasContext(480, 640);
+    renderFrame(mockPopEarly.ctx, tl.evaluateStepFrame(popInner!.stepIndex, 0.25), cfg, { translations });
+    const mockPopLate = createMockCanvasContext(480, 640);
+    renderFrame(mockPopLate.ctx, tl.evaluateStepFrame(popInner!.stepIndex, 0.75), cfg, { translations });
+
+    expect(mockPopEarly.fillTexts.some((t) => t.text === 'Spark Bolt')).toBe(false);
+    const earlyLblPop = mockPopEarly.fillTexts.find((t) => t.text === '2');
+    const lateLblPop = mockPopLate.fillTexts.find((t) => t.text === '2');
+    expect(earlyLblPop).toBeDefined();
+    expect(lateLblPop).toBeDefined();
+    expect(lateLblPop!.y).toBeLessThan(earlyLblPop!.y);
+
+    const earlyAlphaPop = mockPopEarly.strokes
+      .filter((st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5)
+      .at(-1)?.globalAlpha;
+    const lateAlphaPop = mockPopLate.strokes
+      .filter((st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5)
+      .at(-1)?.globalAlpha;
+    expect(earlyAlphaPop).toBeLessThan(1);
+    expect(lateAlphaPop).toBeLessThan(earlyAlphaPop!);
+    expect(lateAlphaPop).toBeGreaterThan(0);
+
+    // Empty panels emit no placeholder strings ('—', 'Waiting...', 'No projectiles...', '(empty)')
+    const emptyState = createInitialStageState({
+      visibleModules: ['deckFlow', 'evalTree', 'evalStack', 'castState', 'projectiles'],
+    });
+    const emptySample: StepFrameSample = {
+      stepIndex: 0,
+      progress: 1,
+      completed: true,
+      preState: emptyState,
+      postState: emptyState,
+      activeOps: [],
+      easing: 'linear',
+    };
+    const mockEmpty = createMockCanvasContext(1280, 720);
+    renderFrame(
+      mockEmpty.ctx,
+      emptySample,
+      createDefaultRenderConfig({
+        width: 1280,
+        height: 720,
+        modules: ['deckFlow', 'evalTree', 'evalStack', 'castState', 'projectiles'],
+        locale: 'en',
+      }),
+    );
+    const emptyTexts = mockEmpty.fillTexts.map((t) => t.text);
+    expect(emptyTexts).not.toContain('—');
+    expect(emptyTexts.some((t) => /waiting|no projectiles|empty|evaluating/i.test(t))).toBe(false);
+  });
+});

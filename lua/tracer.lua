@@ -1,0 +1,1281 @@
+-- NoitaMAE high-fidelity gun.lua instrumentation & coroutine stepper
+-- References WandDBG/files/debugger.lua and NathanSnail/wand_eval_tree
+
+dofile("data/scripts/gun/gun.lua")
+
+local __raw_table_insert = table.insert
+local __raw_table_remove = table.remove
+
+local function copy_table_shallow(src)
+  local dst = {}
+  if src == nil then return dst end
+  for k, v in pairs(src) do
+    dst[k] = v
+  end
+  return dst
+end
+
+local function copy_list(src)
+  local dst = {}
+  if src == nil then return dst end
+  for i = 1, #src do
+    dst[i] = src[i]
+  end
+  return dst
+end
+
+local function serialize_cards(list)
+  local out = {}
+  if list == nil then return out end
+  for i = 1, #list do
+    local a = list[i]
+    out[i] = {
+      instanceId = a.__mae_instance_id or a.inventoryitem_id or i,
+      actionId = a.id or "",
+      deckIndex = a.deck_index or 0,
+      usesRemaining = a.uses_remaining ~= nil and a.uses_remaining or -1,
+      isAlwaysCast = a.permanently_attached == true,
+      sprite = a.sprite or "",
+      type = a.type or 0,
+      mana = a.mana ~= nil and a.mana or 10,
+    }
+  end
+  return out
+end
+
+local function extract_extra_entity_id(raw_path)
+  local trimmed = tostring(raw_path or ""):match("^%s*(.-)%s*$")
+  if trimmed == nil or trimmed == "" then
+    return ""
+  end
+  local base = trimmed:gsub("^.*[/\\]", "")
+  base = base:gsub("%.[xX][mM][lL]$", "")
+  return base
+end
+
+local function serialize_cast_state(cs, shot_type_val, timer_val)
+  if cs == nil then return {} end
+  local extra = {}
+  local extra_list = {}
+  local last_extra = nil
+
+  if type(cs.extra_entities) == "table" then
+    if type(cs.extra_entities.__order) == "table" and type(cs.extra_entities.__counts) == "table" then
+      for _, id in ipairs(cs.extra_entities.__order) do
+        local cnt = cs.extra_entities.__counts[id] or 0
+        if cnt > 0 then
+          extra[id] = cnt
+          __raw_table_insert(extra_list, { id = id, count = cnt })
+        end
+      end
+      last_extra = cs.extra_entities.__last_key
+    else
+      for k, v in pairs(cs.extra_entities) do
+        if k ~= "__order" and k ~= "__counts" and k ~= "__last_key" then
+          extra[k] = v
+          __raw_table_insert(extra_list, { id = tostring(k), count = tonumber(v) or 1 })
+        end
+      end
+    end
+  elseif type(cs.extra_entities) == "string" and cs.extra_entities ~= "" then
+    for token in string.gmatch(cs.extra_entities, "[^,]+") do
+      local id = extract_extra_entity_id(token)
+      if id ~= "" then
+        if extra[id] == nil then
+          __raw_table_insert(extra_list, { id = id, count = 1 })
+          extra[id] = 1
+        else
+          extra[id] = extra[id] + 1
+          for _, entry in ipairs(extra_list) do
+            if entry.id == id then
+              entry.count = extra[id]
+              break
+            end
+          end
+        end
+        last_extra = id
+      end
+    end
+  end
+
+  return {
+    action_id = cs.action_id or "",
+    action_type = cs.action_type or 0,
+    action_mana_drain = cs.action_mana_drain or 0,
+    action_draw_many_count = cs.action_draw_many_count or 0,
+    state_shuffled = cs.state_shuffled == true,
+    state_cards_drawn = cs.state_cards_drawn or 0,
+    state_discarded_action = cs.state_discarded_action == true,
+    state_destroyed_action = cs.state_destroyed_action == true,
+    fire_rate_wait = cs.fire_rate_wait or 0,
+    reload_time = cs.reload_time or 0,
+    speed_multiplier = cs.speed_multiplier or 1.0,
+    child_speed_multiplier = cs.child_speed_multiplier or 1.0,
+    dampening = cs.dampening or 1,
+    explosion_radius = cs.explosion_radius or 0,
+    spread_degrees = cs.spread_degrees or 0,
+    pattern_degrees = cs.pattern_degrees or 0,
+    screenshake = cs.screenshake or 0,
+    recoil = cs.recoil or 0,
+    damage_melee_add = cs.damage_melee_add or 0,
+    damage_projectile_add = cs.damage_projectile_add or 0,
+    damage_electricity_add = cs.damage_electricity_add or 0,
+    damage_fire_add = cs.damage_fire_add or 0,
+    damage_explosion_add = cs.damage_explosion_add or 0,
+    damage_ice_add = cs.damage_ice_add or 0,
+    damage_slice_add = cs.damage_slice_add or 0,
+    damage_healing_add = cs.damage_healing_add or 0,
+    damage_curse_add = cs.damage_curse_add or 0,
+    damage_drill_add = cs.damage_drill_add or 0,
+    damage_null_all = cs.damage_null_all or 0,
+    damage_critical_chance = cs.damage_critical_chance or 0,
+    damage_critical_multiplier = cs.damage_critical_multiplier or 0,
+    explosion_damage_to_materials = cs.explosion_damage_to_materials or 0,
+    knockback_force = cs.knockback_force or 0,
+    lightning_count = cs.lightning_count or 0,
+    material = cs.material or "",
+    material_amount = cs.material_amount or 0,
+    trail_material = cs.trail_material or "",
+    trail_material_amount = cs.trail_material_amount or 0,
+    bounces = cs.bounces or 0,
+    gravity = cs.gravity or 0,
+    light = cs.light or 0,
+    blood_count_multiplier = cs.blood_count_multiplier or 1.0,
+    gore_particles = cs.gore_particles or 0,
+    ragdoll_fx = cs.ragdoll_fx or 0,
+    friendly_fire = cs.friendly_fire == true,
+    physics_impulse_coeff = cs.physics_impulse_coeff or 0,
+    lifetime_add = cs.lifetime_add or 0,
+    extra_entities = extra,
+    extra_entities_list = extra_list,
+    last_extra_entity = last_extra,
+    game_effect_entities = cs.game_effect_entities or "",
+    projectiles = copy_list(cs.projectiles),
+    shot_type = shot_type_val or "root",
+    timer = timer_val or 0,
+  }
+end
+
+-- Build action lookup table and support custom virtual spells
+local __action_by_id = {}
+local function rebuild_action_index()
+  __action_by_id = {}
+  for _, a in ipairs(actions) do
+    __action_by_id[a.id] = a
+  end
+end
+
+function __mae_register_custom_spell(def)
+  local existing = __action_by_id[def.id]
+  local fn
+  if def.luaActionCode and def.luaActionCode ~= "" then
+    local src = def.luaActionCode
+    if not string.find(src, "return%s+function") and not string.find(src, "^%s*function%s*%(") then
+      src = "return function(recursion_level, iteration)\n" .. src .. "\nend"
+    elseif string.find(src, "^%s*function%s*%(") then
+      src = "return " .. src
+    end
+    local chunk, err = load(src, "@custom_spell:" .. tostring(def.id))
+    if chunk == nil then
+      error("Invalid custom spell Lua code for " .. tostring(def.id) .. ": " .. tostring(err))
+    end
+    fn = chunk()
+  else
+    fn = function()
+      if def.relatedProjectiles and #def.relatedProjectiles > 0 then
+        add_projectile(def.relatedProjectiles[1])
+      elseif def.type == ACTION_TYPE_PROJECTILE or def.type == ACTION_TYPE_STATIC_PROJECTILE then
+        add_projectile("data/entities/projectiles/deck/light_bullet.xml")
+      end
+    end
+  end
+
+  local action_obj = existing or {}
+  action_obj.id = def.id
+  action_obj.name = def.name or def.id
+  action_obj.description = def.description or ""
+  action_obj.sprite = def.sprite or "data/ui_gfx/gun_actions/light_bullet.png"
+  action_obj.type = def.type or ACTION_TYPE_PROJECTILE
+  action_obj.mana = def.mana ~= nil and def.mana or 10
+  action_obj.max_uses = def.maxUses ~= nil and def.maxUses or -1
+  action_obj.recursive = false
+  action_obj.related_projectiles = def.relatedProjectiles
+  action_obj.original_action = fn
+  action_obj.action = fn
+  __mae_wrap_action(action_obj, false)
+
+  if existing == nil then
+    __raw_table_insert(actions, action_obj)
+  end
+  rebuild_action_index()
+end
+
+function __mae_get_spell_catalog()
+  local list = {}
+  for _, a in ipairs(actions) do
+    __raw_table_insert(list, {
+      id = a.id,
+      nameKey = a.name or "",
+      descriptionKey = a.description or "",
+      type = a.type or 0,
+      mana = a.mana ~= nil and a.mana or 10,
+      maxUses = a.max_uses ~= nil and a.max_uses or -1,
+      recursive = a.recursive == true,
+      sprite = a.sprite or "",
+      relatedProjectiles = a.related_projectiles,
+    })
+  end
+  return list
+end
+
+-- Instrumentation state (active during stepper execution)
+local __active_tracer = nil
+
+local function action_reset_impl()
+  current_reload_time = current_reload_time - 25
+
+  for _, v in ipairs(hand) do
+    table.insert(discarded, v)
+  end
+  for _, v in ipairs(deck) do
+    table.insert(discarded, v)
+  end
+
+  local hand_copy = copy_list(hand)
+  local deck_copy = copy_list(deck)
+  hand = hand_copy
+  deck = deck_copy
+
+  while #hand > 0 do
+    table.remove(hand, 1)
+  end
+  while #deck > 0 do
+    table.remove(deck, 1)
+  end
+
+  if force_stop_draws == false then
+    force_stop_draws = true
+    move_discarded_to_deck()
+    order_deck()
+  end
+end
+
+function __mae_wrap_action(action, is_always_cast, force_rewrap)
+  if action.__mae_wrapped and not is_always_cast and not force_rewrap then
+    return
+  end
+  local orig = action.original_action or action.action
+  if action.id == "RESET" then
+    orig = action_reset_impl
+  end
+  action.original_action = orig
+  action.__mae_wrapped = true
+
+  action.action = function(recursion_level, iteration, ...)
+    local tracer = __active_tracer
+    if tracer == nil then
+      return orig(recursion_level, iteration, ...)
+    end
+
+    tracer.node_counter = tracer.node_counter + 1
+    local node_id = "n" .. tostring(tracer.node_counter)
+    local parent = tracer.current_node
+
+    local edge_type = tracer.current_explanation
+    if edge_type == "draw" and tracer.pending_shot_edge ~= nil then
+      edge_type = tracer.pending_shot_edge
+    elseif edge_type ~= "draw" and edge_type ~= "always_cast" then
+      if tracer.pending_shot_edge ~= nil then
+        edge_type = tracer.pending_shot_edge
+      elseif parent ~= nil and parent.action_id ~= nil and string.sub(parent.action_id, 1, 7) == "DIVIDE_" then
+        edge_type = "divide"
+      elseif parent ~= nil and parent.action_id ~= nil then
+        edge_type = "copy"
+      else
+        edge_type = "draw"
+      end
+    end
+
+    local node = {
+      nodeId = node_id,
+      parentId = parent and parent.nodeId or nil,
+      actionId = action.id,
+      action_id = action.id,
+      castNumber = tracer.cast_number,
+      edgeType = edge_type,
+      timerFrames = edge_type == "timer" and (tracer.active_shot_timer or tracer.timeout_frames) or nil,
+      recursionLevel = recursion_level or 0,
+      iteration = iteration or 1,
+      drawStep = (edge_type == "draw" or tracer.current_explanation == "draw") and tracer.draw_step or nil,
+      drawTotal = (edge_type == "draw" or tracer.current_explanation == "draw") and tracer.draw_total or nil,
+      explanation = tracer.current_explanation,
+      pending_shot_edge = tracer.pending_shot_edge,
+    }
+
+    tracer.current_node = node
+    if is_always_cast and tracer.adding_always_cast then
+      tracer.adding_always_cast = false
+      tracer.emit("always_cast_add", {
+        actionId = action.id,
+        instanceId = action.__mae_instance_id,
+      })
+    end
+
+    tracer.current_explanation = action.id
+    tracer.pending_shot_edge = nil
+
+    tracer.emit("action_start", {
+      nodeId = node_id,
+      parentId = node.parentId,
+      actionId = action.id,
+      instanceId = action.__mae_instance_id,
+      edgeType = edge_type,
+      timerFrames = node.timerFrames,
+      recursionLevel = node.recursionLevel,
+      iteration = node.iteration,
+      drawStep = node.drawStep,
+      drawTotal = node.drawTotal,
+    })
+
+    local args = { ... }
+    local ret = action.original_action(recursion_level, iteration, table.unpack(args))
+
+    tracer.emit("action_end", {
+      nodeId = node_id,
+      actionId = action.id,
+      instanceId = action.__mae_instance_id,
+      recursionLevel = node.recursionLevel,
+      iteration = node.iteration,
+    })
+
+    tracer.current_node = parent
+    tracer.current_explanation = node.explanation
+    tracer.pending_shot_edge = node.pending_shot_edge
+    return ret
+  end
+end
+
+-- Wrap all base actions once
+function __mae_refresh_actions()
+  for _, action in ipairs(actions) do
+    __mae_wrap_action(action, false)
+  end
+  rebuild_action_index()
+end
+
+__mae_refresh_actions()
+
+-- Hook global gun.lua functions once; delegate to __active_tracer when active
+local __orig_order_deck = order_deck
+local __orig_move_discarded_to_deck = move_discarded_to_deck
+local __orig_move_hand_to_discarded = move_hand_to_discarded
+local __orig_draw_shot = draw_shot
+local __orig_draw_actions = draw_actions
+local __orig_draw_action = draw_action
+local __orig_check_recursion = check_recursion
+local __orig_ConfigGunActionInfo_Init = ConfigGunActionInfo_Init
+local __orig_ConfigGunActionInfo_Copy = ConfigGunActionInfo_Copy
+
+local __cast_state_list_mt = {
+  __concat = function(list, b)
+    for token in string.gmatch(tostring(b or ""), "[^,]+") do
+      local id = extract_extra_entity_id(token)
+      if id ~= "" then
+        if list.__counts[id] == nil then
+          __raw_table_insert(list.__order, id)
+          list.__counts[id] = 1
+        else
+          list.__counts[id] = list.__counts[id] + 1
+        end
+        list.__last_key = id
+      end
+    end
+    return list
+  end,
+}
+
+local function new_cast_state_list()
+  local list = {
+    __order = {},
+    __counts = {},
+    __last_key = nil,
+  }
+  setmetatable(list, __cast_state_list_mt)
+  return list
+end
+
+ConfigGunActionInfo_Init = function(value)
+  value.projectiles = {}
+  __orig_ConfigGunActionInfo_Init(value)
+  value.extra_entities = new_cast_state_list()
+end
+
+ConfigGunActionInfo_Copy = function(source, dest)
+  dest.projectiles = copy_list(source.projectiles)
+  __orig_ConfigGunActionInfo_Copy(source, dest)
+  local copied = new_cast_state_list()
+  if type(source.extra_entities) == "table" then
+    if type(source.extra_entities.__order) == "table" and type(source.extra_entities.__counts) == "table" then
+      copied.__order = copy_list(source.extra_entities.__order)
+      copied.__counts = copy_table_shallow(source.extra_entities.__counts)
+      copied.__last_key = source.extra_entities.__last_key
+    else
+      for k, v in pairs(source.extra_entities) do
+        if k ~= "__order" and k ~= "__counts" and k ~= "__last_key" then
+          local id = tostring(k)
+          __raw_table_insert(copied.__order, id)
+          copied.__counts[id] = tonumber(v) or 1
+          copied.__last_key = id
+        end
+      end
+    end
+  end
+  dest.extra_entities = copied
+end
+
+order_deck = function()
+  local tracer = __active_tracer
+  if tracer == nil then
+    return __orig_order_deck()
+  end
+  for i, a in ipairs(deck) do
+    a.__mae_temp_index = i
+  end
+  __orig_order_deck()
+  local order = {}
+  for i, a in ipairs(deck) do
+    order[i] = a.__mae_temp_index
+    a.__mae_temp_index = nil
+  end
+  tracer.emit("order_deck", {
+    shuffled = gun.shuffle_deck_when_empty == true,
+    order = order,
+  })
+end
+
+move_discarded_to_deck = function()
+  local tracer = __active_tracer
+  if tracer == nil then
+    return __orig_move_discarded_to_deck()
+  end
+  for _, action in ipairs(discarded) do
+    table.insert(deck, action)
+  end
+  local disc_copy = copy_list(discarded)
+  discarded = disc_copy
+  while #discarded > 0 do
+    table.remove(discarded, 1)
+  end
+end
+
+move_hand_to_discarded = function()
+  local tracer = __active_tracer
+  if tracer == nil then
+    return __orig_move_hand_to_discarded()
+  end
+  for _, action in ipairs(hand) do
+    local identify = false
+    if got_projectiles or (action.type == ACTION_TYPE_OTHER) or (action.type == ACTION_TYPE_UTILITY) then
+      if action.uses_remaining > 0 then
+        if action.custom_uses_logic then
+          -- custom uses logic managed by action itself
+        elseif action.is_identified then
+          action.uses_remaining = action.uses_remaining - 1
+          local reduce_uses = ActionUsesRemainingChanged(action.inventoryitem_id, action.uses_remaining)
+          if not reduce_uses then
+            action.uses_remaining = action.uses_remaining + 1
+          end
+        end
+      end
+      identify = true
+    end
+    if identify then
+      ActionUsed(action.inventoryitem_id)
+      action.is_identified = true
+    end
+    if action.uses_remaining ~= 0 or action.custom_uses_logic then
+      if action.permanently_attached == nil then
+        table.insert(discarded, action)
+      end
+    end
+  end
+
+  local hand_copy = copy_list(hand)
+  hand = hand_copy
+  while #hand > 0 do
+    local top = hand[1]
+    if top.permanently_attached ~= nil then
+      __raw_table_remove(hand, 1)
+      tracer.emit("always_cast_remove", {
+        actionId = top.id,
+        instanceId = top.__mae_instance_id,
+      })
+    elseif top.uses_remaining == 0 and not top.custom_uses_logic then
+      __raw_table_remove(hand, 1)
+      tracer.emit("depleted_card_remove", {
+        actionId = top.id,
+        instanceId = top.__mae_instance_id,
+      })
+    else
+      table.remove(hand, 1)
+    end
+  end
+end
+
+draw_shot = function(shot, instant_reload_if_empty)
+  local tracer = __active_tracer
+  if tracer == nil then
+    return __orig_draw_shot(shot, instant_reload_if_empty)
+  end
+
+  local c_old = c
+  c = shot.state
+
+  if c_old ~= c then
+    tracer.group_counter = tracer.group_counter + 1
+    tracer.cast_block_counter = tracer.cast_block_counter + 1
+    local block_idx = tracer.cast_block_counter
+    local group_id = "g" .. tostring(tracer.group_counter)
+    local parent_group = tracer.current_group
+    local new_group = {
+      groupId = group_id,
+      blockIndex = block_idx,
+      castNumber = tracer.cast_number,
+      triggerType = tracer.shot_type,
+      timerFrames = tracer.shot_type == "timer" and tracer.timeout_frames or nil,
+      parentProjectile = tracer.current_projectile ~= "" and tracer.current_projectile or nil,
+      projectiles = {},
+      children = {},
+      castState = nil,
+    }
+    if parent_group ~= nil then
+      __raw_table_insert(parent_group.children, new_group)
+    else
+      __raw_table_insert(tracer.root_groups, new_group)
+    end
+    tracer.current_group = new_group
+
+    tracer.emit("new_cast_state", {
+      groupId = group_id,
+      blockIndex = block_idx,
+      parentGroupId = parent_group and parent_group.groupId or nil,
+      triggerType = tracer.shot_type,
+      timerFrames = new_group.timerFrames,
+      parentProjectile = new_group.parentProjectile,
+    })
+
+    local prev_shot_edge = tracer.pending_shot_edge
+    local prev_owner_exp = tracer.active_shot_owner_exp
+    if tracer.shot_type == "trigger" or tracer.shot_type == "timer" or tracer.shot_type == "death_trigger" then
+      tracer.active_shot_edge = tracer.shot_type
+      tracer.active_shot_timer = tracer.timeout_frames
+      tracer.active_shot_owner_exp = tracer.current_explanation
+    else
+      tracer.active_shot_edge = nil
+      tracer.active_shot_timer = nil
+      tracer.active_shot_owner_exp = nil
+    end
+
+    tracer.pending_shot_edge = tracer.active_shot_edge
+
+    draw_actions(shot.num_of_cards_to_draw, instant_reload_if_empty)
+    register_action(shot.state)
+    SetProjectileConfigs()
+
+    tracer.pending_shot_edge = prev_shot_edge
+    tracer.active_shot_edge = nil
+    tracer.active_shot_timer = nil
+    tracer.active_shot_owner_exp = prev_owner_exp
+
+    new_group.castState = serialize_cast_state(shot.state, new_group.triggerType, new_group.timerFrames or 0)
+    tracer.emit("register_action", {
+      groupId = group_id,
+      blockIndex = block_idx,
+      parentGroupId = parent_group and parent_group.groupId or nil,
+      projectiles = copy_list(shot.state.projectiles),
+      triggerType = new_group.triggerType,
+    })
+
+    tracer.current_group = parent_group
+  else
+    local root_group = tracer.current_group
+    if root_group == nil then
+      tracer.group_counter = tracer.group_counter + 1
+      local group_id = "g" .. tostring(tracer.group_counter)
+      root_group = {
+        groupId = group_id,
+        blockIndex = 0,
+        castNumber = tracer.cast_number,
+        triggerType = "root",
+        projectiles = {},
+        children = {},
+        castState = nil,
+      }
+      __raw_table_insert(tracer.root_groups, root_group)
+      tracer.current_group = root_group
+    end
+    local group_id = root_group.groupId
+
+    shot_structure = {}
+    draw_actions(shot.num_of_cards_to_draw, instant_reload_if_empty)
+    register_action(shot.state)
+    SetProjectileConfigs()
+
+    root_group.castState = serialize_cast_state(shot.state, "root", 0)
+    tracer.emit("register_action", {
+      groupId = group_id,
+      projectiles = copy_list(shot.state.projectiles),
+      triggerType = "root",
+    })
+    tracer.current_group = nil
+  end
+
+  c = c_old
+end
+
+draw_actions = function(how_many, instant_reload_if_empty)
+  local tracer = __active_tracer
+  if tracer == nil then
+    return __orig_draw_actions(how_many, instant_reload_if_empty)
+  end
+  tracer.draw_total = how_many
+  tracer.draw_step = 0
+  return __orig_draw_actions(how_many, instant_reload_if_empty)
+end
+
+draw_action = function(instant_reload_if_empty)
+  local tracer = __active_tracer
+  if tracer == nil then
+    return __orig_draw_action(instant_reload_if_empty)
+  end
+  local old_exp = tracer.current_explanation
+  local old_edge = tracer.pending_shot_edge
+  local prev_wrapping = tracer.is_wrapping
+  if #deck <= 0 and instant_reload_if_empty and (force_stop_draws == false) then
+    tracer.is_wrapping = true
+  end
+  tracer.current_explanation = "draw"
+  if tracer.active_shot_edge ~= nil and old_exp == tracer.active_shot_owner_exp then
+    tracer.pending_shot_edge = tracer.active_shot_edge
+  else
+    tracer.pending_shot_edge = nil
+  end
+  tracer.draw_step = tracer.draw_step + 1
+  local out = __orig_draw_action(instant_reload_if_empty)
+  if not out then
+    tracer.draw_step = tracer.draw_step - 1
+  end
+  tracer.is_wrapping = prev_wrapping
+  tracer.current_explanation = old_exp
+  tracer.pending_shot_edge = old_edge
+  return out
+end
+
+check_recursion = function(data, rec_)
+  local rec = __orig_check_recursion(data, rec_)
+  local tracer = __active_tracer
+  if tracer ~= nil and rec == -1 and data ~= nil then
+    tracer.node_counter = tracer.node_counter + 1
+    local node_id = "n" .. tostring(tracer.node_counter)
+    tracer.emit("recursion_limit", {
+      nodeId = node_id,
+      parentId = tracer.current_node and tracer.current_node.nodeId or nil,
+      actionId = data.id,
+      recursionLevel = recursion_level,
+    })
+  end
+  return rec
+end
+
+-- Override engine callbacks during traced simulation
+local function install_traced_callbacks(tracer)
+  OnNotEnoughManaForAction = function()
+    tracer.pending_discard_reason = "mana"
+  end
+
+  ActionUsesRemainingChanged = function(inventoryitem_id, uses_remaining)
+    if uses_remaining < 0 then
+      return false
+    end
+    tracer.uses_table[inventoryitem_id] = uses_remaining
+    tracer.emit("uses_changed", {
+      inventoryitemId = inventoryitem_id,
+      usesRemaining = uses_remaining,
+    })
+    return true
+  end
+
+  BeginProjectile = function(entity_filename)
+    tracer.current_projectile = entity_filename
+    if c.projectiles == nil then c.projectiles = {} end
+    __raw_table_insert(c.projectiles, entity_filename)
+    if tracer.current_group ~= nil then
+      __raw_table_insert(tracer.current_group.projectiles, entity_filename)
+    end
+    tracer.emit("projectile_add", {
+      entityFilename = entity_filename,
+      groupId = tracer.current_group and tracer.current_group.groupId or nil,
+      nodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+    })
+  end
+
+  EndProjectile = function()
+    tracer.current_projectile = ""
+  end
+
+  BeginTriggerTimer = function(frames)
+    tracer.shot_type = "timer"
+    tracer.timeout_frames = frames
+    tracer.emit("trigger_begin", {
+      triggerType = "timer",
+      timerFrames = frames,
+      parentProjectile = tracer.current_projectile,
+      nodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+    })
+  end
+
+  BeginTriggerHitWorld = function()
+    tracer.shot_type = "trigger"
+    tracer.timeout_frames = 0
+    tracer.emit("trigger_begin", {
+      triggerType = "trigger",
+      parentProjectile = tracer.current_projectile,
+      nodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+    })
+  end
+
+  BeginTriggerDeath = function()
+    tracer.shot_type = "death_trigger"
+    tracer.timeout_frames = 0
+    tracer.emit("trigger_begin", {
+      triggerType = "death_trigger",
+      parentProjectile = tracer.current_projectile,
+      nodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+    })
+  end
+
+  EndTrigger = function()
+    tracer.emit("trigger_end", {
+      triggerType = tracer.shot_type,
+      nodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+    })
+    tracer.shot_type = "root"
+    tracer.timeout_frames = 0
+  end
+
+  StartReload = function(reload_frames)
+    tracer.reloaded = true
+    tracer.cast_reloaded = true
+    tracer.cast_reload_frames = math.max(0, reload_frames or current_reload_time or 0)
+    tracer.emit("reload_start", {
+      reloadTime = reload_frames or current_reload_time,
+    })
+  end
+
+  table.insert = function(t, item)
+    local table_name = nil
+    if t == discarded then table_name = "discarded"
+    elseif t == hand then table_name = "hand"
+    elseif t == deck then table_name = "deck" end
+
+    if table_name ~= nil then
+      local matched = false
+      for j, r in ipairs(tracer.removed_actions) do
+        if r.action == item then
+          local reason = tracer.pending_discard_reason
+          if reason == nil and table_name == "discarded" and r.table_name == "deck" and item.uses_remaining == 0 then
+            reason = "uses"
+          end
+          tracer.pending_discard_reason = nil
+          __raw_table_remove(tracer.removed_actions, j)
+          __raw_table_insert(t, item)
+          if reason == "mana" then
+            tracer.emit("not_enough_mana", {
+              actionId = item.id,
+              instanceId = item.__mae_instance_id,
+              source = r.table_name,
+              dest = table_name,
+              fromIndex = r.index,
+            })
+          elseif reason == "uses" then
+            tracer.emit("no_uses_left", {
+              actionId = item.id,
+              instanceId = item.__mae_instance_id,
+              source = r.table_name,
+              dest = table_name,
+              fromIndex = r.index,
+            })
+          else
+            tracer.emit("card_move", {
+              actionId = item.id,
+              instanceId = item.__mae_instance_id,
+              source = r.table_name,
+              dest = table_name,
+              fromIndex = r.index,
+              isWrap = tracer.is_wrapping == true,
+              isDraw = (r.table_name == "deck" and table_name == "hand"),
+            })
+          end
+          matched = true
+          break
+        end
+      end
+      if not matched then
+        __raw_table_insert(tracer.inserted_actions, { table_name = table_name, action = item })
+        return __raw_table_insert(t, item)
+      end
+      return
+    end
+    return __raw_table_insert(t, item)
+  end
+
+  table.remove = function(t, index)
+    local table_name = nil
+    if t == discarded then table_name = "discarded"
+    elseif t == hand then table_name = "hand"
+    elseif t == deck then table_name = "deck" end
+
+    if table_name ~= nil then
+      local item = t[index]
+      local matched = false
+      for j, r in ipairs(tracer.inserted_actions) do
+        if r.action == item then
+          __raw_table_remove(tracer.inserted_actions, j)
+          local ret = __raw_table_remove(t, index)
+          tracer.emit("card_move", {
+            actionId = item.id,
+            instanceId = item.__mae_instance_id,
+            source = table_name,
+            dest = r.table_name,
+            fromIndex = index,
+            isWrap = tracer.is_wrapping == true,
+            isDraw = (table_name == "deck" and r.table_name == "hand"),
+          })
+          matched = true
+          return ret
+        end
+      end
+      if not matched then
+        __raw_table_insert(tracer.removed_actions, { table_name = table_name, action = item, index = index })
+      end
+    end
+    return __raw_table_remove(t, index)
+  end
+end
+
+local function restore_callbacks()
+  table.insert = __raw_table_insert
+  table.remove = __raw_table_remove
+end
+
+local function build_card_instance(action_id, instance_id, uses_remaining, is_always_cast, env_cfg)
+  local base = __action_by_id[action_id]
+  if base == nil then
+    error("Unknown Noita spell ID: " .. tostring(action_id))
+  end
+  local cloned = {}
+  clone_action(base, cloned)
+  cloned.original_action = base.original_action
+  cloned.sprite = base.sprite
+  cloned.__mae_instance_id = instance_id
+  __mae_wrap_action(cloned, is_always_cast, true)
+
+  if is_always_cast then
+    cloned.permanently_attached = true
+    cloned.uses_remaining = -1
+    cloned.deck_index = nil
+  else
+    cloned.inventoryitem_id = instance_id
+    cloned.is_identified = true
+    if uses_remaining ~= nil then
+      cloned.uses_remaining = uses_remaining
+    elseif base.max_uses ~= nil and base.max_uses ~= -1 and env_cfg and env_cfg.maximizeUses ~= nil then
+      cloned.uses_remaining = env_cfg.maximizeUses and base.max_uses or 0
+    elseif base.max_uses ~= nil and base.max_uses ~= -1 then
+      cloned.uses_remaining = base.max_uses
+    else
+      cloned.uses_remaining = -1
+    end
+    if env_cfg and env_cfg.unlimitedSpells and not base.never_unlimited then
+      cloned.uses_remaining = -1
+    end
+  end
+  return cloned
+end
+
+local function ac_play_actions(action)
+  OnActionPlayed(action.id)
+  -- Insert directly into hand so initial always-cast placement doesn't register a removable inserted_action before RESET
+  __raw_table_insert(hand, action)
+  __active_tracer.adding_always_cast = true
+
+  set_current_action(action)
+  action.action()
+
+  local is_projectile = false
+  if action.type == ACTION_TYPE_PROJECTILE or action.type == ACTION_TYPE_STATIC_PROJECTILE or action.type == ACTION_TYPE_MATERIAL then
+    is_projectile = true
+    got_projectiles = true
+  end
+
+  if is_projectile then
+    for _, modifier in ipairs(active_extra_modifiers) do
+      extra_modifiers[modifier]()
+    end
+  end
+  current_reload_time = current_reload_time + ACTION_DRAW_RELOAD_TIME_INCREASE
+end
+
+local __mae_stepper_seq = 0
+local __mae_steppers = {}
+
+function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
+  __mae_reset_env_state(env_cfg)
+  if env_cfg and env_cfg.randomSeed ~= nil then
+    SetRandomSeed(env_cfg.randomSeed, env_cfg.randomSeed)
+  end
+
+  _clear_deck(false)
+
+  local max_casts = tonumber(wand_cfg.maxCasts) or 26
+  local stop_on_reload = wand_cfg.stopOnReload ~= false
+  local mana_max = tonumber(wand_cfg.manaMax) or 100
+  local current_mana = mana_max
+
+  gun = {
+    actions_per_round = tonumber(wand_cfg.actionsPerRound) or 1,
+    shuffle_deck_when_empty = wand_cfg.shuffleDeckWhenEmpty == true,
+    reload_time = tonumber(wand_cfg.reloadTime) or 20,
+    deck_capacity = tonumber(wand_cfg.capacity) or 10,
+  }
+
+  state_from_game = {}
+  ConfigGunActionInfo_Init(state_from_game)
+  state_from_game.fire_rate_wait = tonumber(wand_cfg.castDelay) or 10
+  state_from_game.spread_degrees = tonumber(wand_cfg.spreadDegrees) or 0
+  state_from_game.speed_multiplier = tonumber(wand_cfg.speedMultiplier) or 1.0
+
+  local always_casts = {}
+  local start_deck = {}
+  local uses_table = {}
+  local instance_counter = 0
+
+  if wand_cfg.alwaysCasts then
+    for _, slot in ipairs(wand_cfg.alwaysCasts) do
+      instance_counter = instance_counter + 1
+      local ac = build_card_instance(slot.id, instance_counter, -1, true, env_cfg)
+      __raw_table_insert(always_casts, ac)
+    end
+  end
+
+  if wand_cfg.spells then
+    for _, slot in ipairs(wand_cfg.spells) do
+      instance_counter = instance_counter + 1
+      if slot.isAlwaysCast then
+        local ac = build_card_instance(slot.id, instance_counter, -1, true, env_cfg)
+        __raw_table_insert(always_casts, ac)
+      else
+        local card = build_card_instance(slot.id, instance_counter, slot.usesRemaining, false, env_cfg)
+        card.deck_index = #deck
+        uses_table[card.inventoryitem_id] = card.uses_remaining
+        __raw_table_insert(deck, card)
+        __raw_table_insert(start_deck, card)
+      end
+    end
+  end
+
+  local tracer = {
+    step_index = 0,
+    cast_number = 1,
+    node_counter = 0,
+    group_counter = 0,
+    cast_block_counter = 0,
+    root_cast_state = nil,
+    current_node = nil,
+    current_explanation = "root",
+    pending_shot_edge = nil,
+    shot_type = "root",
+    timeout_frames = 0,
+    current_projectile = "",
+    draw_total = 0,
+    draw_step = 0,
+    is_wrapping = false,
+    adding_always_cast = false,
+    pending_discard_reason = nil,
+    removed_actions = {},
+    inserted_actions = {},
+    uses_table = uses_table,
+    root_groups = {},
+    current_group = nil,
+    reloaded = false,
+    cast_reloaded = false,
+    cast_reload_frames = 0,
+    silent = false,
+  }
+
+  local start_cast_number = 1
+  if checkpoint ~= nil then
+    tracer.step_index = checkpoint.stepIndex or 0
+    start_cast_number = checkpoint.nextCastNumber or 1
+    tracer.cast_number = start_cast_number
+    current_mana = checkpoint.mana or mana_max
+    first_shot = checkpoint.firstShot == true
+    current_reload_time = checkpoint.currentReloadTime or gun.reload_time
+    if checkpoint.rngState then
+      __mae_set_rng_state(checkpoint.rngState)
+    end
+    if checkpoint.envState then
+      __mae_restore_env_state(checkpoint.envState)
+    end
+
+    -- Rebuild deck & discarded from saved card states
+    local card_by_id = {}
+    for _, sc in ipairs(start_deck) do
+      card_by_id[sc.__mae_instance_id] = sc
+    end
+    deck = {}
+    for _, saved in ipairs(checkpoint.deck or {}) do
+      local cinst = card_by_id[saved.instanceId]
+      if cinst ~= nil then
+        cinst.uses_remaining = saved.usesRemaining
+        cinst.deck_index = saved.deckIndex
+        __raw_table_insert(deck, cinst)
+      end
+    end
+    discarded = {}
+    for _, saved in ipairs(checkpoint.discarded or {}) do
+      local cinst = card_by_id[saved.instanceId]
+      if cinst ~= nil then
+        cinst.uses_remaining = saved.usesRemaining
+        cinst.deck_index = saved.deckIndex
+        __raw_table_insert(discarded, cinst)
+      end
+    end
+    hand = {}
+    tracer.reloaded = checkpoint.reloaded == true
+  else
+    first_shot = true
+    reloading = false
+    start_reload = false
+    got_projectiles = false
+  end
+
+  local function make_checkpoint_obj(next_cast_num)
+    return {
+      stepIndex = tracer.step_index,
+      nextCastNumber = next_cast_num,
+      mana = mana,
+      firstShot = first_shot,
+      currentReloadTime = current_reload_time,
+      reloaded = tracer.reloaded,
+      rngState = __mae_get_rng_state(),
+      envState = __mae_get_env_state(),
+      deck = serialize_cards(deck),
+      discarded = serialize_cards(discarded),
+    }
+  end
+
+  tracer.emit = function(event_type, info, extra_checkpoint)
+    tracer.step_index = tracer.step_index + 1
+    if tracer.silent then
+      coroutine.yield({
+        stepIndex = tracer.step_index,
+        castNumber = tracer.cast_number,
+        type = event_type,
+        info = info or {},
+        castCheckpoint = extra_checkpoint,
+      })
+      return
+    end
+    local ev = {
+      stepIndex = tracer.step_index,
+      castNumber = tracer.cast_number,
+      type = event_type,
+      info = info or {},
+      mana = mana,
+      currentReloadTime = current_reload_time,
+      deck = serialize_cards(deck),
+      hand = serialize_cards(hand),
+      discarded = serialize_cards(discarded),
+      castState = serialize_cast_state(c, tracer.shot_type, tracer.timeout_frames),
+      rootCastState = serialize_cast_state(tracer.root_cast_state or c, "root", 0),
+      currentBlockIndex = tracer.current_group and tracer.current_group.blockIndex or 0,
+      rootGroups = event_type == "cast_done" and tracer.root_groups or nil,
+      castCheckpoint = extra_checkpoint,
+    }
+    coroutine.yield(ev)
+  end
+
+  local co = coroutine.create(function()
+    __active_tracer = tracer
+    install_traced_callbacks(tracer)
+
+    local cast_limit = max_casts
+    local cast_num = start_cast_number
+
+    while (not stop_on_reload or not tracer.reloaded or #deck > #start_deck) and cast_limit > 0 do
+      tracer.cast_reloaded = false
+      tracer.cast_reload_frames = 0
+      tracer.cast_number = cast_num
+      tracer.root_groups = {}
+      tracer.current_group = nil
+
+      -- Refresh frame seed cleanly if not overridden
+      if env_cfg and env_cfg.randomSeed ~= nil and first_shot then
+        SetRandomSeed(env_cfg.randomSeed, env_cfg.randomSeed)
+      end
+
+      _start_shot(current_mana)
+      tracer.root_cast_state = c
+      tracer.cast_block_counter = 0
+      tracer.group_counter = tracer.group_counter + 1
+      local root_group_id = "g" .. tostring(tracer.group_counter)
+      local root_group = {
+        groupId = root_group_id,
+        blockIndex = 0,
+        castNumber = cast_num,
+        triggerType = "root",
+        projectiles = {},
+        children = {},
+        castState = nil,
+      }
+      __raw_table_insert(tracer.root_groups, root_group)
+      tracer.current_group = root_group
+
+      tracer.emit("cast_start", {
+        castNumber = cast_num,
+        rootGroupId = root_group_id,
+        blockIndex = 0,
+        mana = mana,
+        actionsPerRound = gun.actions_per_round,
+      })
+
+      tracer.current_node = { nodeId = nil, action_id = nil }
+      playing_permanent_card = true
+      tracer.current_explanation = "always_cast"
+      for _, ac in ipairs(always_casts) do
+        instance_counter = instance_counter + 1
+        local ac_clone = {}
+        clone_action(ac, ac_clone)
+        ac_clone.original_action = ac.original_action
+        ac_clone.permanently_attached = true
+        ac_clone.uses_remaining = -1
+        ac_clone.sprite = ac.sprite
+        ac_clone.__mae_instance_id = instance_counter
+        __mae_wrap_action(ac_clone, true)
+        handle_mana_addition(ac_clone)
+        ac_play_actions(ac_clone)
+      end
+      playing_permanent_card = false
+
+      tracer.shot_type = "root"
+      _draw_actions_for_shot(false)
+      _handle_reload()
+
+      -- Replenish mana between casts over max(cast_delay, reload_time) + nextCastDelay frames
+      local cast_delay_frames = math.max(0, c.fire_rate_wait or 0)
+      local reload_frames = tracer.cast_reloaded and math.max(0, tracer.cast_reload_frames or current_reload_time or 0) or 0
+      local extra_delay_frames = math.max(0, math.floor(tonumber(env_cfg and env_cfg.nextCastDelay) or 0))
+      local has_next_cast = (cast_limit > 1) and (not stop_on_reload or not tracer.reloaded or #deck > #start_deck)
+
+      if has_next_cast then
+        local base_wait_frames = math.max(1, cast_delay_frames, reload_frames)
+        local total_wait_frames = base_wait_frames + extra_delay_frames
+        local wait_kind = (tracer.cast_reloaded and reload_frames > cast_delay_frames) and "recharge" or "cast_delay"
+
+        local prev_mana = mana
+        local next_mana = mana
+        if total_wait_frames > 0 and wand_cfg.manaChargeSpeed then
+          next_mana = math.min(mana_max, mana + (tonumber(wand_cfg.manaChargeSpeed) * total_wait_frames) / 60.0)
+        end
+
+        tracer.emit("cast_done", {
+          castNumber = cast_num,
+          reloaded = tracer.cast_reloaded,
+          nextMana = next_mana,
+        })
+
+        mana = next_mana
+        current_mana = next_mana
+        __mae_advance_frame(total_wait_frames)
+
+        local cp = make_checkpoint_obj(cast_num + 1)
+        tracer.emit("cast_wait", {
+          castNumber = cast_num,
+          waitKind = wait_kind,
+          castDelayFrames = cast_delay_frames,
+          reloadFrames = reload_frames,
+          extraDelayFrames = extra_delay_frames,
+          totalWaitFrames = total_wait_frames,
+          reloaded = tracer.cast_reloaded,
+          prevMana = prev_mana,
+          nextMana = next_mana,
+          manaGain = next_mana - prev_mana,
+          frameNumber = GameGetFrameNum(),
+        }, cp)
+      else
+        local next_mana = mana
+        local recharge_frames = math.max(cast_delay_frames, reload_frames)
+        if recharge_frames > 0 and wand_cfg.manaChargeSpeed then
+          next_mana = math.min(mana_max, mana + (tonumber(wand_cfg.manaChargeSpeed) * recharge_frames) / 60.0)
+        end
+        current_mana = next_mana
+
+        local cp = make_checkpoint_obj(cast_num + 1)
+        tracer.emit("cast_done", {
+          castNumber = cast_num,
+          reloaded = tracer.cast_reloaded,
+          nextMana = next_mana,
+        }, cp)
+      end
+
+      cast_num = cast_num + 1
+      cast_limit = cast_limit - 1
+    end
+
+    restore_callbacks()
+    __active_tracer = nil
+    return nil
+  end)
+
+  __mae_stepper_seq = __mae_stepper_seq + 1
+  local sid = __mae_stepper_seq
+  __mae_steppers[sid] = {
+    co = co,
+    tracer = tracer,
+  }
+
+  return {
+    stepperId = sid,
+    startDeck = serialize_cards(start_deck),
+    alwaysCasts = serialize_cards(always_casts),
+    initialCheckpoint = make_checkpoint_obj(start_cast_number),
+  }
+end
+
+function __mae_dispose_stepper(stepper_id)
+  if stepper_id ~= nil then
+    __mae_steppers[stepper_id] = nil
+  end
+end
+
+function __mae_next_step(stepper_id, lightweight)
+  local entry = __mae_steppers[stepper_id]
+  if entry == nil or coroutine.status(entry.co) == "dead" then
+    __mae_steppers[stepper_id] = nil
+    return nil
+  end
+  entry.tracer.silent = lightweight == true
+  local ok, val = coroutine.resume(entry.co)
+  entry.tracer.silent = false
+  if not ok then
+    restore_callbacks()
+    __active_tracer = nil
+    __mae_steppers[stepper_id] = nil
+    error("Lua stepper error: " .. tostring(val))
+  end
+  if coroutine.status(entry.co) == "dead" then
+    __mae_steppers[stepper_id] = nil
+  end
+  return val
+end

@@ -1,0 +1,505 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  clampMaxSteps,
+  createStreamingSession,
+  formatCompressedTreeText,
+  getSpellCatalog,
+  getWorkspaceRoot,
+  simulateWand,
+} from '../src/index.js';
+
+describe('NoitaMAE Lua Simulation Core', () => {
+  it('loads the full official spell catalog from Noita_beta_data', async () => {
+    const catalog = await getSpellCatalog();
+    expect(catalog.length).toBeGreaterThan(350);
+    const spark = catalog.find((s) => s.id === 'LIGHT_BULLET');
+    expect(spark).toBeDefined();
+    expect(spark?.sprite).toContain('light_bullet.png');
+  });
+
+  it('simulates multicast and deck wrapping accurately', async () => {
+    const trace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 300,
+      spells: [{ id: 'BURST_2' }, { id: 'LIGHT_BULLET' }, { id: 'SPITTER' }],
+    }, {}, { maxCasts: 2 });
+
+    expect(trace.totalSteps).toBeGreaterThan(0);
+    expect(trace.projectileGroups.length).toBeGreaterThanOrEqual(1);
+    const allProjs = trace.projectileGroups.flatMap((g) => g.projectiles);
+    expect(allProjs.some((p) => p.includes('light_bullet'))).toBe(true);
+    expect(allProjs.some((p) => p.includes('spitter'))).toBe(true);
+
+    // Trigger wrap with BURST_3 + 2 projectiles on cast 1
+    const wrapTrace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 300,
+      spells: [{ id: 'LIGHT_BULLET' }, { id: 'BURST_2' }, { id: 'SPITTER' }],
+    }, {}, { maxCasts: 2 });
+
+    const wrapMoves = wrapTrace.events.filter(
+      (e) => e.type === 'card_move' && e.info.isWrap === true,
+    );
+    expect(wrapMoves.length).toBeGreaterThan(0);
+  });
+
+  it('respects Always Cast special draw-1 rule', async () => {
+    const trace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 300,
+      alwaysCasts: [{ id: 'DAMAGE' }],
+      spells: [{ id: 'LIGHT_BULLET' }, { id: 'ARROW' }],
+    }, {}, { maxCasts: 1 });
+
+    // Cast #1 should fire LIGHT_BULLET only (DAMAGE in always cast does not draw an extra spell),
+    // leaving ARROW in deck.
+    const cast1Group = trace.projectileGroups[0];
+    expect(cast1Group.projectiles.length).toBe(1);
+    expect(cast1Group.projectiles[0]).toContain('light_bullet');
+    expect(cast1Group.castState.damage_projectile_add).toBeGreaterThan(0);
+  });
+
+  it('produces deterministic shuffles under fixed randomSeed', async () => {
+    const wand = {
+      actionsPerRound: 1,
+      shuffleDeckWhenEmpty: true,
+      manaMax: 300,
+      spells: [{ id: 'LIGHT_BULLET' }, { id: 'SPITTER' }, { id: 'ARROW' }, { id: 'RUBBER_BALL' }],
+    };
+    const t1 = await simulateWand(wand, { randomSeed: 4242 }, { maxCasts: 2 });
+    const t2 = await simulateWand(wand, { randomSeed: 4242 }, { maxCasts: 2 });
+
+    const seq1 = t1.projectileGroups.flatMap((g) => g.projectiles);
+    const seq2 = t2.projectileGroups.flatMap((g) => g.projectiles);
+    expect(seq1).toEqual(seq2);
+  });
+
+  it('tracks triggers, timers, and ADD_TRIGGER nested projectile groups', async () => {
+    const trigTrace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 500,
+      spells: [{ id: 'LIGHT_BULLET_TIMER' }, { id: 'DAMAGE' }, { id: 'SPITTER' }],
+    }, {}, { maxCasts: 1 });
+
+    expect(trigTrace.projectileGroups.length).toBe(1);
+    const root = trigTrace.projectileGroups[0];
+    expect(root.projectiles[0]).toContain('light_bullet');
+    expect(root.children.length).toBe(1);
+    expect(root.children[0].triggerType).toBe('timer');
+    expect(root.children[0].timerFrames).toBe(10);
+    expect(root.children[0].projectiles[0]).toContain('spitter');
+
+    const addTrigTrace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 500,
+      spells: [{ id: 'ADD_TRIGGER' }, { id: 'DAMAGE' }, { id: 'LIGHT_BULLET' }, { id: 'SPITTER' }],
+    }, {}, { maxCasts: 1 });
+
+    const addRoot = addTrigTrace.projectileGroups[0];
+    expect(addRoot.children.length).toBe(1);
+    expect(addRoot.children[0].triggerType).toBe('trigger');
+    expect(addRoot.children[0].projectiles[0]).toContain('spitter');
+  });
+
+  it('compresses DIVIDE_10 into repeatCount = 10 and supports Greek letters', async () => {
+    const trace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 1000,
+      spells: [{ id: 'DIVIDE_10' }, { id: 'LIGHT_BULLET' }, { id: 'ALPHA' }],
+    }, {}, { maxCasts: 1 });
+
+    const cast1 = trace.compressedTrees[0];
+    expect(cast1).toBeDefined();
+    const divideNode = cast1.children.find((c) => c.actionId === 'DIVIDE_10');
+    expect(divideNode).toBeDefined();
+    expect(divideNode?.children.length).toBe(1);
+    expect(divideNode?.children[0].actionId).toBe('LIGHT_BULLET');
+    expect(divideNode?.children[0].repeatCount).toBe(10);
+
+    const text = formatCompressedTreeText(trace.compressedTrees, { locale: 'zh-cn' });
+    expect(text).toContain('× 10');
+
+    // Zeta reads secondary wand options from EnvConfig
+    const zetaTrace = await simulateWand(
+      { actionsPerRound: 1, manaMax: 500, spells: [{ id: 'ZETA' }] },
+      { zetaOptions: ['LIGHT_BULLET'] },
+      { maxCasts: 1 },
+    );
+    expect(zetaTrace.projectileGroups.flatMap((g) => g.projectiles).some((p) => p.includes('light_bullet'))).toBe(true);
+  });
+
+  it('handles RESET (Wand Refresh) and conditional IF_HALF / IF_ENEMY', async () => {
+    const resetTrace = await simulateWand({
+      actionsPerRound: 1,
+      manaMax: 500,
+      spells: [{ id: 'LIGHT_BULLET' }, { id: 'RESET' }, { id: 'ARROW' }],
+    }, {}, { maxCasts: 2 });
+    const projs = resetTrace.projectileGroups.flatMap((g) => g.projectiles);
+    expect(projs.some((p) => p.includes('arrow'))).toBe(false);
+
+    // IF_ENEMY requires >= 15 enemies; skips LIGHT_BULLET to SPITTER when nEnemies = 0, casts LIGHT_BULLET when nEnemies = 15
+    const noEnemyTrace = await simulateWand(
+      { actionsPerRound: 1, manaMax: 500, spells: [{ id: 'IF_ENEMY' }, { id: 'LIGHT_BULLET' }, { id: 'IF_END' }, { id: 'SPITTER' }] },
+      { nEnemies: 0 },
+      { maxCasts: 1 },
+    );
+    expect(noEnemyTrace.projectileGroups.flatMap((g) => g.projectiles).some((p) => p.includes('spitter'))).toBe(true);
+    expect(noEnemyTrace.projectileGroups.flatMap((g) => g.projectiles).some((p) => p.includes('light_bullet'))).toBe(false);
+
+    const withEnemyTrace = await simulateWand(
+      { actionsPerRound: 1, manaMax: 500, spells: [{ id: 'IF_ENEMY' }, { id: 'LIGHT_BULLET' }, { id: 'IF_END' }, { id: 'SPITTER' }] },
+      { nEnemies: 15 },
+      { maxCasts: 1 },
+    );
+    expect(withEnemyTrace.projectileGroups.flatMap((g) => g.projectiles).some((p) => p.includes('light_bullet'))).toBe(true);
+
+    // IF_HALF toggles GUN_ACTION_IF_HALF_STATUS: status=0 casts LIGHT_BULLET, status=1 skips to SPITTER
+    const halfOffTrace = await simulateWand(
+      { actionsPerRound: 1, manaMax: 500, spells: [{ id: 'IF_HALF' }, { id: 'LIGHT_BULLET' }, { id: 'IF_END' }, { id: 'SPITTER' }] },
+      { everyOtherState: false },
+      { maxCasts: 1 },
+    );
+    expect(halfOffTrace.projectileGroups[0].projectiles.some((p) => p.includes('light_bullet'))).toBe(true);
+
+    const halfOnTrace = await simulateWand(
+      { actionsPerRound: 1, manaMax: 500, spells: [{ id: 'IF_HALF' }, { id: 'LIGHT_BULLET' }, { id: 'IF_END' }, { id: 'SPITTER' }] },
+      { everyOtherState: true },
+      { maxCasts: 1 },
+    );
+    expect(halfOnTrace.projectileGroups[0].projectiles.some((p) => p.includes('spitter'))).toBe(true);
+    expect(halfOnTrace.projectileGroups[0].projectiles.some((p) => p.includes('light_bullet'))).toBe(false);
+  });
+
+  it('supports custom virtual spells and external Mod Lua append files', async () => {
+    const playgroundDir = path.join(getWorkspaceRoot(), 'Gemini Playground');
+    fs.mkdirSync(playgroundDir, { recursive: true });
+    const modLuaPath = path.join(playgroundDir, 'test_mod_spells.lua');
+    fs.writeFileSync(
+      modLuaPath,
+      `
+table.insert(actions, {
+  id = "MOD_TEST_ORB",
+  name = "Mod Test Orb",
+  description = "Custom mod spell for test",
+  sprite = "data/ui_gfx/gun_actions/light_bullet.png",
+  type = ACTION_TYPE_PROJECTILE,
+  mana = 5,
+  action = function()
+    add_projectile("data/entities/projectiles/deck/light_bullet.xml")
+  end,
+})
+`,
+      'utf8',
+    );
+
+    try {
+      const trace = await simulateWand(
+        {
+          actionsPerRound: 1,
+          manaMax: 200,
+          spells: [{ id: 'MOD_TEST_ORB' }, { id: 'CUSTOM_VIRTUAL_BOLT' }],
+        },
+        {},
+        {
+          maxCasts: 2,
+          mods: {
+            luaAppendFiles: [modLuaPath],
+            customSpells: [
+              {
+                id: 'CUSTOM_VIRTUAL_BOLT',
+                name: 'Custom Virtual Bolt',
+                type: 0,
+                mana: 12,
+                luaActionCode: 'c.damage_projectile_add = c.damage_projectile_add + 0.5; add_projectile("data/entities/projectiles/deck/spitter.xml")',
+              },
+            ],
+          },
+        },
+      );
+
+      const allProjs = trace.projectileGroups.flatMap((g) => g.projectiles);
+      expect(allProjs.some((p) => p.includes('light_bullet'))).toBe(true);
+      expect(allProjs.some((p) => p.includes('spitter'))).toBe(true);
+    } finally {
+      if (fs.existsSync(modLuaPath)) {
+        fs.unlinkSync(modLuaPath);
+      }
+    }
+  });
+
+  it('enforces Mode A maxSteps truncation and hardMaxSteps ceiling', async () => {
+    expect(clampMaxSteps(50000, 10000)).toBe(10000);
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 1000,
+        spells: [{ id: 'DIVIDE_10' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxSteps: 10, maxCasts: 5 },
+    );
+
+    expect(trace.totalSteps).toBe(10);
+    expect(trace.truncated).toBe(true);
+  });
+
+  it('supports Mode B infinite streaming with forward/backward stepping past sliding window', async () => {
+    const wand = {
+      actionsPerRound: 1,
+      manaMax: 1000,
+      spells: [{ id: 'DIVIDE_4' }, { id: 'LIGHT_BULLET' }],
+    };
+
+    const bounded = await simulateWand(wand, {}, { maxSteps: 200, maxCasts: 3 });
+    const session = await createStreamingSession(wand, {}, {
+      mode: 'streaming',
+      historyWindowSize: 10, // Tiny window to force checkpoint-based backward re-simulation
+      maxCasts: 3,
+      maxSteps: 100,
+    });
+
+    try {
+      let st = await session.stepForward(10);
+      expect(st.viewCursor).toBe(10);
+
+      st = await session.stepForward(10);
+      expect(st.viewCursor).toBe(20);
+      expect(st.windowStartStep).toBe(11);
+
+      // Step backward inside sliding window
+      st = await session.stepBackward(1);
+      expect(st.viewCursor).toBe(19);
+      expect(st.currentEvent?.type).toBe(bounded.events[18].type);
+
+      // Step backward PAST the sliding window (e.g. from 19 back to 4, < windowStartStep 11)
+      st = await session.stepBackward(15);
+      expect(st.viewCursor).toBe(4);
+      expect(st.currentEvent?.stepIndex).toBe(4);
+      expect(st.currentEvent?.type).toBe(bounded.events[3].type);
+      expect(st.currentEvent?.deck.length).toBe(bounded.events[3].deck.length);
+
+      // Extract bounded range for video export
+      const rangeTrace = await session.extractRange(5, 18);
+      expect(rangeTrace.events.length).toBe(14);
+      expect(rangeTrace.events[0].stepIndex).toBe(5);
+      expect(rangeTrace.events[13].stepIndex).toBe(18);
+
+      await expect(session.extractRange(1, 150)).rejects.toThrow(/exceeds maxSteps/);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it('simulates multi-cast multi-divide + RESET wand cleanly without WASM memory faults', async () => {
+    const spells = [
+      'BURST_3',
+      'ADD_DEATH_TRIGGER',
+      'LARPA_CHAOS_2',
+      'LINE_ARC',
+      'MEGALASER',
+      'BURST_2',
+      'DAMAGE',
+      'SWAPPER_PROJECTILE',
+      'EXPLODING_DEER',
+      'DIVIDE_10',
+      'DIVIDE_4',
+      'DIVIDE_2',
+      'DIVIDE_3',
+      'PHASING_ARC',
+      'RESET',
+    ].map((id) => ({ id }));
+
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        reloadTime: 20,
+        castDelay: 10,
+        manaMax: 10000,
+        manaChargeSpeed: 10000,
+        capacity: 15,
+        spells,
+      },
+      {},
+      { maxCasts: 2, maxSteps: 2000 },
+    );
+
+    expect(trace.totalCasts).toBe(2);
+    expect(trace.totalSteps).toBeGreaterThan(600);
+    expect(trace.compressedTrees).toHaveLength(2);
+    expect(trace.projectileGroups.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('duplicates Always Cast MANA_REDUCE via RESET across 50 steps without self-loop moves', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        castDelay: 10,
+        reloadTime: 20,
+        manaMax: 100,
+        manaChargeSpeed: 100,
+        capacity: 3,
+        alwaysCasts: [{ id: 'MANA_REDUCE', isAlwaysCast: true }],
+        spells: [{ id: 'BURST_2' }, { id: 'NUKE_GIGA' }, { id: 'RESET' }],
+      },
+      {},
+      { maxSteps: 50, maxCasts: 20 },
+    );
+
+    expect(trace.totalSteps).toBe(50);
+    expect(trace.truncated).toBe(true);
+    expect(trace.totalCasts).toBeGreaterThanOrEqual(2);
+
+    const badMoves = trace.events.filter(
+      (e) => e.type === 'card_move' && e.info.source === e.info.dest,
+    );
+    expect(badMoves).toHaveLength(0);
+
+    const cast1Done = trace.events.find((e) => e.type === 'cast_done' && e.castNumber === 1);
+    expect(cast1Done).toBeDefined();
+    expect(cast1Done!.deck).toHaveLength(4);
+    expect(cast1Done!.deck.some((c) => c.actionId === 'MANA_REDUCE')).toBe(true);
+  });
+
+  it('continues past wand reload for multiple casts when stopOnReload is false', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        capacity: 5,
+        spells: [
+          { id: 'ADD_DEATH_TRIGGER' },
+          { id: 'BUCKSHOT' },
+          { id: 'LIGHT_BULLET' },
+          { id: 'AIR_BULLET' },
+          { id: 'ACIDSHOT' },
+        ],
+      },
+      {},
+      { maxSteps: 500, maxCasts: 2, stopOnReload: false },
+    );
+
+    expect(trace.totalCasts).toBe(2);
+    expect(trace.projectileGroups).toHaveLength(2);
+    expect(trace.projectileGroups[0].children).toHaveLength(3);
+    expect(trace.projectileGroups[1].children).toHaveLength(3);
+    expect(trace.projectileGroups[0].children.every((c) => c.triggerType === 'death_trigger')).toBe(true);
+    expect(trace.projectileGroups[1].children.every((c) => c.triggerType === 'death_trigger')).toBe(true);
+
+    const cast2Done = trace.events.find((e) => e.type === 'cast_done' && e.castNumber === 2);
+    expect(cast2Done).toBeDefined();
+    const acidCard = cast2Done!.deck.find((c) => c.actionId === 'ACIDSHOT');
+    expect(acidCard?.usesRemaining).toBe(18);
+  });
+
+  it('tracks rootCastState vs current child castState, blockIndex (#0/#1..), and ordered concise extra_entities', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 5000,
+        spells: [
+          { id: 'DIVIDE_3' },
+          { id: 'PINGPONG_PATH' },
+          { id: 'ADD_TRIGGER' },
+          { id: 'TENTACLE' },
+          { id: 'NOLLA' },
+          { id: 'LIGHT_BULLET' },
+        ],
+      },
+      {},
+      { maxSteps: 500, maxCasts: 1 },
+    );
+
+    expect(trace.projectileGroups).toHaveLength(1);
+    const rootGroup = trace.projectileGroups[0];
+    expect(rootGroup.blockIndex).toBe(0);
+    expect(rootGroup.children.length).toBeGreaterThanOrEqual(1);
+    expect(rootGroup.children[0].blockIndex).toBe(1);
+
+    const nollaEv = trace.events.find(
+      (e) => e.type === 'action_end' && e.info.actionId === 'NOLLA',
+    );
+    expect(nollaEv).toBeDefined();
+    expect(nollaEv!.currentBlockIndex).toBe(1);
+
+    // Root #0 accumulated pingpong_path (via DIVIDE_3) while trigger child #1 accumulated nolla
+    const rootExtra = nollaEv!.rootCastState?.extra_entities_list ?? [];
+    expect(rootExtra.some((e) => e.id === 'pingpong_path' && e.count === 3)).toBe(true);
+    expect(rootExtra.some((e) => e.id === 'nolla')).toBe(false);
+
+    const childExtra = nollaEv!.castState.extra_entities_list ?? [];
+    expect(childExtra.some((e) => e.id === 'nolla' && e.count === 1)).toBe(true);
+    expect(nollaEv!.castState.last_extra_entity).toBe('nolla');
+  });
+
+  it('supports nextCastDelay and emits inter-cast cast_wait with accurate mana & frame recovery', async () => {
+    // Case A: Non-reloaded / Cast Delay longer than Recharge -> waitKind = 'cast_delay'
+    const delayTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        castDelay: 24,
+        reloadTime: 10,
+        manaMax: 200,
+        manaChargeSpeed: 20,
+        spells: [{ id: 'SLOW_BULLET' }, { id: 'SLOW_BULLET' }],
+      },
+      { nextCastDelay: 30, frameNumber: 100 },
+      { maxCasts: 2 },
+    );
+
+    const delayWait = delayTrace.events.find((e) => e.type === 'cast_wait');
+    expect(delayWait).toBeDefined();
+    expect(delayWait!.info.waitKind).toBe('cast_delay');
+    expect(delayWait!.info.reloaded).toBe(false);
+    expect(delayWait!.info.castDelayFrames).toBe(30); // 24 + 6 from SLOW_BULLET
+    expect(delayWait!.info.extraDelayFrames).toBe(30);
+    expect(delayWait!.info.totalWaitFrames).toBe(60);
+    expect(delayWait!.info.prevMana).toBe(170);
+    expect(delayWait!.info.manaGain).toBe(20);
+    expect(delayWait!.mana).toBe(190);
+    expect(delayWait!.info.frameNumber).toBe(160);
+
+    // Case B: Reloaded & Recharge > Cast Delay -> waitKind = 'recharge'
+    const rechargeTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        castDelay: 4,
+        reloadTime: 40,
+        manaMax: 200,
+        manaChargeSpeed: 20,
+        spells: [{ id: 'SLOW_BULLET' }],
+      },
+      { nextCastDelay: 20 },
+      { maxCasts: 2, stopOnReload: false },
+    );
+
+    const rechargeWait = rechargeTrace.events.find((e) => e.type === 'cast_wait');
+    expect(rechargeWait).toBeDefined();
+    expect(rechargeWait!.info.waitKind).toBe('recharge');
+    expect(rechargeWait!.info.reloaded).toBe(true);
+    expect(rechargeWait!.info.castDelayFrames).toBe(10); // 4 + 6 from SLOW_BULLET
+    expect(rechargeWait!.info.reloadFrames).toBe(40);
+    expect(rechargeWait!.info.extraDelayFrames).toBe(20);
+    expect(rechargeWait!.info.totalWaitFrames).toBe(60);
+    expect(rechargeWait!.mana).toBe(190);
+
+    // Case C: Single cast (maxCasts: 1) emits no cast_wait
+    const singleTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        castDelay: 24,
+        reloadTime: 10,
+        manaMax: 200,
+        manaChargeSpeed: 20,
+        spells: [{ id: 'SLOW_BULLET' }, { id: 'SLOW_BULLET' }],
+      },
+      { nextCastDelay: 30 },
+      { maxCasts: 1 },
+    );
+    expect(singleTrace.events.some((e) => e.type === 'cast_wait')).toBe(false);
+  });
+});

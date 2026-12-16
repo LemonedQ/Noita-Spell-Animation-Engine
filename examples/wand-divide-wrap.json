@@ -1,0 +1,36 @@
+{
+  "wand": {
+    "actionsPerRound": 1,
+    "shuffleDeckWhenEmpty": false,
+    "reloadTime": 18,
+    "castDelay": 6,
+    "manaMax": 600,
+    "manaChargeSpeed": 200,
+    "capacity": 4,
+    "spreadDegrees": 0,
+    "speedMultiplier": 1,
+    "spells": [
+      { "id": "DIVIDE_10" },
+      { "id": "LIGHT_BULLET" },
+      { "id": "ALPHA" }
+    ]
+  },
+  "env": {
+    "unlimitedSpells": true
+  },
+  "sim": {
+    "mode": "bounded",
+    "maxSteps": 1000
+  },
+  "render": {
+    "width": 1280,
+    "height": 720,
+    "fps": 60,
+    "background": "#080a0f",
+    "format": "mp4",
+    "locale": "en",
+    "modules": ["deckFlow", "evalTree", "projectiles"],
+    "pacing": "normal",
+    "speed": 1.0
+  }
+}

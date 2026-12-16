@@ -1,0 +1,38 @@
+{
+  "wand": {
+    "actionsPerRound": 1,
+    "shuffleDeckWhenEmpty": false,
+    "reloadTime": 20,
+    "castDelay": 10,
+    "manaMax": 300,
+    "manaChargeSpeed": 150,
+    "capacity": 4,
+    "spreadDegrees": 0,
+    "speedMultiplier": 1,
+    "spells": [
+      { "id": "LIGHT_BULLET_TRIGGER" },
+      { "id": "DAMAGE" },
+      { "id": "BURST_2" },
+      { "id": "LIGHT_BULLET" }
+    ]
+  },
+  "env": {
+    "unlimitedSpells": false,
+    "everyOtherState": false
+  },
+  "sim": {
+    "mode": "bounded",
+    "maxSteps": 1000
+  },
+  "render": {
+    "width": 1280,
+    "height": 720,
+    "fps": 60,
+    "background": "#080a0f",
+    "format": "mp4",
+    "locale": "en",
+    "modules": ["deckFlow", "evalTree", "castState", "projectiles"],
+    "pacing": "normal",
+    "speed": 1.0
+  }
+}

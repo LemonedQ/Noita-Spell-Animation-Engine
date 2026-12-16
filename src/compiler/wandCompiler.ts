@@ -1,0 +1,502 @@
+import {
+  opAddAlwaysCast,
+  opMoveCard,
+  opRejectCard,
+  opRemoveAlwaysCast,
+  opRemoveDepletedCard,
+  opSetMana,
+  opShuffleDeck,
+  opTriggerReload,
+  opUpdateCastState,
+} from '../primitives/index.js';
+import { OnlineTreeCompressor } from '../sim/treeCompressor.js';
+import { getPacingStepDuration } from '../engine/stepTimeline.js';
+import type {
+  CardInstance,
+  CompileOptions,
+  ProjectileGroup,
+  SceneContext,
+  SimulationTrace,
+  StageState,
+  StepAnimationOp,
+  TraceEvent,
+} from '../types/index.js';
+import { applyStepOpsToState } from '../engine/stage.js';
+
+function mapCardMoveOp(ev: TraceEvent): StepAnimationOp {
+  const info = ev.info;
+  const source = String(info.source ?? 'deck') as 'deck' | 'hand' | 'discarded' | 'alwaysCast';
+  const dest = String(info.dest ?? 'hand') as 'deck' | 'hand' | 'discarded' | 'alwaysCast';
+  const fromIndex = Math.max(0, Number(info.fromIndex ?? 1) - 1);
+  const isWrap = Boolean(info.isWrap);
+  const isDraw = typeof info.isDraw === 'boolean' ? info.isDraw : source === 'deck' && dest === 'hand';
+  return {
+    ...opMoveCard({
+      fromZone: source,
+      toZone: dest,
+      fromIndex,
+      isWrap,
+      isDraw,
+    }),
+  };
+}
+
+/**
+ * Compiles a single TraceEvent into a batch of atomic StepAnimationOps + label.
+ * Shared between Mode A (compileWandTrace) and Mode B (streaming session step rendering).
+ */
+export function compileTraceEventToOps(
+  ev: TraceEvent,
+  compressor: OnlineTreeCompressor,
+  accumulatedGroups: ProjectileGroup[],
+  alwaysCastLookup?: Map<number, CardInstance>,
+): { label: string; ops: StepAnimationOp[]; durationFactor: number; fixedDurationSec?: number } {
+  const ops: StepAnimationOp[] = [];
+  let label: string = ev.type;
+  let durationFactor = 1.0;
+  let fixedDurationSec: number | undefined;
+
+  const computedRowId = ev.compressedTreesSnapshot ? undefined : compressor.processEvent(ev);
+  const rowId = ev.compressedRowId ?? computedRowId;
+  const treesSnapshot = ev.compressedTreesSnapshot ?? compressor.snapshot();
+
+  const updateStateOp = (deltas?: undefined) => ({
+    ...opUpdateCastState(ev.castState, deltas),
+    payload: {
+      snapshot: ev.castState,
+      rootSnapshot: ev.rootCastState,
+      blockIndex: ev.currentBlockIndex ?? 0,
+      deltas,
+      reloadTime: ev.currentReloadTime,
+    },
+  });
+
+  switch (ev.type) {
+    case 'cast_start': {
+      label = `Cast @${ev.castNumber} Start`;
+      const rootGroupId = String(ev.info.rootGroupId ?? `cast_${ev.castNumber}_root`);
+      ops.push({
+        type: 'set_status_banner',
+        payload: {
+          banner: `Cast @${ev.castNumber}`,
+          castNumber: ev.castNumber,
+          reloading: false,
+          resetActionStack: true,
+        },
+      });
+      ops.push({
+        type: 'spawn_projectile_group',
+        payload: {
+          group: {
+            groupId: rootGroupId,
+            blockIndex: typeof ev.info.blockIndex === 'number' ? ev.info.blockIndex : 0,
+            castNumber: ev.castNumber,
+            triggerType: 'root',
+            projectiles: [],
+            children: [],
+            castState: ev.castState,
+          },
+          setActiveRoot: true,
+        },
+      });
+      ops.push(opSetMana(ev.mana));
+      ops.push(updateStateOp());
+      ops.push({
+        type: 'set_compressed_trees',
+        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+      });
+      durationFactor = 0.7;
+      break;
+    }
+
+    case 'order_deck': {
+      const shuffled = Boolean(ev.info.shuffled);
+      label = shuffled ? 'Shuffle Deck' : 'Sort Deck';
+      const order = Array.isArray(ev.info.order) ? (ev.info.order as number[]) : undefined;
+      ops.push(opShuffleDeck(order));
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: shuffled ? 'Shuffle Deck' : 'Order Deck' },
+      });
+      durationFactor = 0.85;
+      break;
+    }
+
+    case 'always_cast_add': {
+      const actionId = String(ev.info.actionId ?? '');
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      const acCard =
+        (instanceId !== undefined ? ev.hand.find((c) => c.instanceId === instanceId) : undefined) ??
+        (instanceId !== undefined ? alwaysCastLookup?.get(instanceId) : undefined) ??
+        ev.hand.find((c) => c.isAlwaysCast && c.actionId === actionId);
+      label = `Always Cast: ${actionId}`;
+      ops.push(opAddAlwaysCast(actionId, instanceId, acCard));
+      ops.push(opSetMana(ev.mana));
+      break;
+    }
+
+    case 'always_cast_remove': {
+      const actionId = typeof ev.info.actionId === 'string' ? ev.info.actionId : undefined;
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      label = actionId ? `Destroy Always Cast: ${actionId}` : 'Destroy Always Cast';
+      ops.push(opRemoveAlwaysCast(0, instanceId, actionId));
+      durationFactor = 0.9;
+      break;
+    }
+
+    case 'depleted_card_remove': {
+      const actionId = typeof ev.info.actionId === 'string' ? ev.info.actionId : undefined;
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      label = actionId ? `Depleted Card Removed: ${actionId}` : 'Depleted Card Removed';
+      ops.push(opRemoveDepletedCard(0, instanceId, actionId));
+      durationFactor = 0.9;
+      break;
+    }
+
+    case 'card_move': {
+      const actionId = String(ev.info.actionId ?? '');
+      const isWrap = Boolean(ev.info.isWrap);
+      label = isWrap
+        ? `Wrap ${actionId} (${ev.info.source} -> ${ev.info.dest})`
+        : `Move ${actionId} (${ev.info.source} -> ${ev.info.dest})`;
+      ops.push(mapCardMoveOp(ev));
+      ops.push(opSetMana(ev.mana));
+      break;
+    }
+
+    case 'not_enough_mana': {
+      const actionId = String(ev.info.actionId ?? '');
+      const fromIndex = Math.max(0, Number(ev.info.fromIndex ?? 1) - 1);
+      label = `Not Enough Mana: ${actionId}`;
+      ops.push(opRejectCard(fromIndex, 'mana', actionId));
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: `Not enough mana: ${actionId}` },
+      });
+      durationFactor = 1.85;
+      break;
+    }
+
+    case 'no_uses_left': {
+      const actionId = String(ev.info.actionId ?? '');
+      const fromIndex = Math.max(0, Number(ev.info.fromIndex ?? 1) - 1);
+      label = `No Uses Left: ${actionId}`;
+      ops.push(opRejectCard(fromIndex, 'uses', actionId));
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: `No uses left: ${actionId}` },
+      });
+      durationFactor = 1.0;
+      break;
+    }
+
+    case 'action_start': {
+      const actionId = String(ev.info.actionId ?? '');
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      const nodeId = String(ev.info.nodeId ?? '');
+      const edgeType = typeof ev.info.edgeType === 'string' ? ev.info.edgeType : undefined;
+      label = `Eval: ${actionId}`;
+      ops.push({
+        type: 'push_active_action',
+        payload: { nodeId, instanceId, actionId, edgeType },
+      });
+      ops.push({
+        type: 'set_compressed_trees',
+        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+      });
+      ops.push(updateStateOp());
+      ops.push(opSetMana(ev.mana));
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: `Eval ${actionId}` },
+      });
+      break;
+    }
+
+    case 'action_end': {
+      const actionId = String(ev.info.actionId ?? '');
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      const nodeId = String(ev.info.nodeId ?? '');
+      label = `End: ${actionId}`;
+      ops.push({
+        type: 'pop_active_action',
+        payload: { nodeId, instanceId, actionId },
+      });
+      ops.push({
+        type: 'set_compressed_trees',
+        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+      });
+      ops.push(updateStateOp());
+      durationFactor = 0.65;
+      break;
+    }
+
+    case 'recursion_limit': {
+      const actionId = String(ev.info.actionId ?? '');
+      label = `Recursion Limit: ${actionId}`;
+      ops.push({
+        type: 'set_compressed_trees',
+        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+      });
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: `Recursion Limit: ${actionId}` },
+      });
+      break;
+    }
+
+    case 'new_cast_state': {
+      const triggerType =
+        (ev.info.triggerType as ProjectileGroup['triggerType']) ?? 'trigger';
+      label = `New Shot (${triggerType})`;
+      ops.push({
+        type: 'attach_trigger_payload',
+        payload: {
+          parentGroupId: String(ev.info.parentGroupId ?? ''),
+          childGroup: {
+            groupId: String(ev.info.groupId ?? ''),
+            blockIndex: typeof ev.info.blockIndex === 'number' ? ev.info.blockIndex : undefined,
+            castNumber: ev.castNumber,
+            triggerType,
+            timerFrames:
+              typeof ev.info.timerFrames === 'number' ? ev.info.timerFrames : undefined,
+            parentProjectile:
+              typeof ev.info.parentProjectile === 'string' && ev.info.parentProjectile
+                ? ev.info.parentProjectile
+                : undefined,
+            projectiles: [],
+            children: [],
+            castState: ev.castState,
+          },
+        },
+      });
+      ops.push(updateStateOp());
+      durationFactor = 0.7;
+      break;
+    }
+
+    case 'projectile_add': {
+      const entityFilename = String(ev.info.entityFilename ?? '');
+      label = `Projectile: ${entityFilename}`;
+      ops.push({
+        type: 'add_projectile_to_group',
+        payload: {
+          groupId: String(ev.info.groupId ?? ''),
+          projectile: entityFilename,
+        },
+      });
+      ops.push(updateStateOp());
+      durationFactor = 0.65;
+      break;
+    }
+
+    case 'trigger_begin': {
+      label = `Trigger Begin (${String(ev.info.triggerType ?? 'trigger')})`;
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: `Trigger: ${String(ev.info.triggerType ?? 'trigger')}` },
+      });
+      durationFactor = 0.7;
+      break;
+    }
+
+    case 'trigger_end': {
+      label = `Trigger End`;
+      durationFactor = 0.5;
+      break;
+    }
+
+    case 'register_action': {
+      label = `Register Shot`;
+      if (typeof ev.info.parentGroupId === 'string' && ev.info.parentGroupId) {
+        ops.push({
+          type: 'set_active_projectile_group',
+          payload: { groupId: ev.info.parentGroupId },
+        });
+      }
+      ops.push(updateStateOp());
+      durationFactor = 0.75;
+      break;
+    }
+
+    case 'uses_changed': {
+      label = `Uses Changed`;
+      ops.push({
+        type: 'consume_spell_use',
+        payload: {
+          instanceId: ev.info.inventoryitemId,
+          usesRemaining: ev.info.usesRemaining,
+        },
+        easing: 'easeOutQuad',
+        highlightColor: '#f6ad55',
+      });
+      durationFactor = 0.65;
+      break;
+    }
+
+    case 'reload_start': {
+      const reloadTime = Number(ev.info.reloadTime ?? ev.currentReloadTime);
+      label = `Reload (${reloadTime}f)`;
+      ops.push(opTriggerReload(reloadTime));
+      ops.push({
+        type: 'set_status_banner',
+        payload: { banner: `Reload (${(reloadTime / 60).toFixed(2)}s)`, reloading: true },
+      });
+      break;
+    }
+
+    case 'cast_done': {
+      label = `Cast @${ev.castNumber} Done`;
+      if (ev.projectileGroupsSnapshot) {
+        ops.push({
+          type: 'set_projectile_groups',
+          payload: { groups: ev.projectileGroupsSnapshot, clearActiveRoot: true },
+        });
+      } else {
+        const castGroups = accumulatedGroups.filter((g) => g.castNumber <= ev.castNumber);
+        if (castGroups.length > 0) {
+          ops.push({
+            type: 'set_projectile_groups',
+            payload: { groups: castGroups, clearActiveRoot: true },
+          });
+        } else {
+          ops.push({
+            type: 'set_active_projectile_group',
+            payload: { groupId: null, clearActiveRoot: true },
+          });
+        }
+      }
+      ops.push(opSetMana(ev.mana));
+      ops.push(updateStateOp());
+      break;
+    }
+
+    case 'cast_wait': {
+      const waitKind = ev.info.waitKind === 'recharge' ? 'recharge' : 'cast_delay';
+      const castDelayFrames = Number(ev.info.castDelayFrames ?? 0);
+      const reloadFrames = Number(ev.info.reloadFrames ?? 0);
+      const extraDelayFrames = Number(ev.info.extraDelayFrames ?? 0);
+      const totalWaitFrames = Number(ev.info.totalWaitFrames ?? 0);
+      const reloaded = Boolean(ev.info.reloaded);
+      const manaGain = Number(ev.info.manaGain ?? 0);
+
+      const baseFrames = waitKind === 'recharge' ? reloadFrames : castDelayFrames;
+      const waitLabel = waitKind === 'recharge' ? 'Recharge' : 'Cast Delay';
+      const detail =
+        extraDelayFrames > 0
+          ? `${baseFrames}f +${extraDelayFrames}f (${(totalWaitFrames / 60).toFixed(2)}s)`
+          : `${totalWaitFrames}f (${(totalWaitFrames / 60).toFixed(2)}s)`;
+
+      label = `Wait ${waitLabel} (${detail})`;
+      fixedDurationSec = 0.5;
+
+      ops.push({
+        type: 'cast_wait',
+        easing: 'linear',
+        payload: {
+          waitKind,
+          castDelayFrames,
+          reloadFrames,
+          extraDelayFrames,
+          totalWaitFrames,
+          reloaded,
+          manaGain,
+        },
+      });
+      ops.push(opSetMana(ev.mana));
+      if (typeof ev.info.frameNumber === 'number') {
+        ops.push({
+          type: 'update_env_param',
+          payload: { key: 'frameNumber', value: ev.info.frameNumber },
+        });
+      }
+      ops.push({
+        type: 'set_status_banner',
+        payload: {
+          banner: `Wait ${waitLabel} ${detail}`,
+        },
+      });
+      break;
+    }
+  }
+
+  return { label, ops, durationFactor, fixedDurationSec };
+}
+
+/**
+ * Compiles a Mode A SimulationTrace into a SceneContext's StepTimeline using atomic primitives,
+ * allowing optional user hooks before/after casts and events.
+ */
+export async function compileWandTrace(
+  ctx: SceneContext,
+  trace: SimulationTrace,
+  options: CompileOptions = {},
+): Promise<void> {
+  if (options.modules) {
+    ctx.stage.setVisibleModules(options.modules);
+  }
+  if (options.layoutOverrides) {
+    for (const [modId, ov] of Object.entries(options.layoutOverrides)) {
+      if (ov) ctx.stage.setLayoutOverride(modId as keyof typeof options.layoutOverrides, ov);
+    }
+  }
+
+  ctx.stage.setWandMeta(trace.wand);
+  ctx.stage.setEnvParams(trace.env);
+  ctx.stage.initDeck(trace.startDeck, trace.alwaysCasts);
+
+  const baseDur = getPacingStepDuration(options.pacing ?? 'normal', options.speed ?? 1.0);
+  const compressor = new OnlineTreeCompressor();
+  const alwaysCastLookup = new Map(trace.alwaysCasts.map((c) => [c.instanceId, c]));
+
+  for (const ev of trace.events) {
+    if (ev.type === 'cast_start' && options.hooks?.onCastStart) {
+      await options.hooks.onCastStart(ev.castNumber, ev);
+    }
+    if (options.hooks?.beforeEvent) {
+      await options.hooks.beforeEvent(ev);
+    }
+
+    const { label, ops, durationFactor, fixedDurationSec } = compileTraceEventToOps(
+      ev,
+      compressor,
+      trace.projectileGroups,
+      alwaysCastLookup,
+    );
+    const stepDur =
+      fixedDurationSec !== undefined
+        ? fixedDurationSec / Math.max(0.1, options.speed ?? 1.0)
+        : Math.max(0.05, baseDur * durationFactor);
+    await ctx.emitRawStep(label, ops, stepDur, ev);
+
+    if (options.hooks?.afterEvent) {
+      await options.hooks.afterEvent(ev);
+    }
+    if (ev.type === 'cast_done' && options.hooks?.onCastEnd) {
+      await options.hooks.onCastEnd(ev.castNumber, ev);
+    }
+  }
+}
+
+/**
+ * Applies a Mode B streaming TraceEvent directly onto a StageState to produce the next step state
+ * and frame sample without requiring pre-building the entire timeline.
+ */
+export function applyStreamingEventToStage(
+  prevState: StageState,
+  ev: TraceEvent,
+  nextStepIndex: number,
+): { nextState: StageState; label: string; ops: StepAnimationOp[] } {
+  const dummyComp = new OnlineTreeCompressor();
+  const { label, ops } = compileTraceEventToOps(
+    ev,
+    dummyComp,
+    ev.projectileGroupsSnapshot ?? [],
+  );
+  const nextState = applyStepOpsToState(prevState, ops, nextStepIndex);
+  // Ensure deck zones mirror exact Lua state
+  nextState.deck = ev.deck.map((c) => ({ ...c }));
+  nextState.hand = ev.hand.map((c) => ({ ...c }));
+  nextState.discarded = ev.discarded.map((c) => ({ ...c }));
+  return { nextState, label, ops };
+}
