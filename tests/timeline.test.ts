@@ -5,6 +5,7 @@ import {
   compileWandTrace,
   computeEvalStackScroll,
   computeEvalTreeScrollY,
+  computeEvalTreeStickyLayout,
   computeModuleLayouts,
   CONFUSION_FALLBACK_SPRITE,
   createDefaultRenderConfig,
@@ -31,14 +32,15 @@ import {
 function createMockCanvasContext(width = 1280, height = 720): {
   ctx: MaeCanvasContext;
   calls: string[];
-  fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string }>;
+  fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; x?: number; y?: number; w?: number; h?: number }>;
   fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string }>;
-  strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number }>;
+  strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }>;
 } {
   const calls: string[] = [];
-  const fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string }> = [];
+  const fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; x?: number; y?: number; w?: number; h?: number }> = [];
   const fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string }> = [];
-  const strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number }> = [];
+  const strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }> = [];
+  let lastRect: { x: number; y: number; w: number; h: number } | undefined;
   const stateStack: Array<{
     fillStyle: string;
     strokeStyle: string;
@@ -77,19 +79,23 @@ function createMockCanvasContext(width = 1280, height = 720): {
     },
     translate: () => {},
     scale: () => {},
-    beginPath: () => {},
+    beginPath: () => {
+      lastRect = undefined;
+    },
     closePath: () => {},
     moveTo: () => {},
     lineTo: () => {},
     bezierCurveTo: () => {},
     quadraticCurveTo: () => {},
     arc: () => {},
-    rect: () => {},
+    rect: (x: number, y: number, w: number, h: number) => {
+      lastRect = { x, y, w, h };
+    },
     roundRect: () => {},
     clip: () => {},
     fill: () => {
       calls.push('fill');
-      fills.push({ kind: 'fill', fillStyle: String(ctx.fillStyle) });
+      fills.push({ kind: 'fill', fillStyle: String(ctx.fillStyle), ...lastRect });
     },
     stroke: () => {
       calls.push('stroke');
@@ -97,12 +103,13 @@ function createMockCanvasContext(width = 1280, height = 720): {
         strokeStyle: String(ctx.strokeStyle),
         lineWidth: ctx.lineWidth,
         globalAlpha: ctx.globalAlpha,
+        ...lastRect,
       });
     },
     clearRect: () => calls.push('clearRect'),
-    fillRect: () => {
+    fillRect: (x: number, y: number, w: number, h: number) => {
       calls.push('fillRect');
-      fills.push({ kind: 'fillRect', fillStyle: String(ctx.fillStyle) });
+      fills.push({ kind: 'fillRect', fillStyle: String(ctx.fillStyle), x, y, w, h });
     },
     strokeRect: () => calls.push('strokeRect'),
     fillText: (text: string, x: number, y: number) => {
@@ -479,7 +486,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(stageFinal.deck.map((c) => c.actionId)).toEqual(['BURST_2', 'RESET']);
   });
 
-  it('omits non-draw lavender highlights and smoothly fades/morphs blue & orange call-stack highlights', async () => {
+  it('renders 3-layer highlights (dim orange stack, gliding bright orange cursor, top blue draw) without color morphing', async () => {
     const trace = await simulateWand(
       {
         actionsPerRound: 1,
@@ -498,7 +505,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const cfg = createDefaultRenderConfig({ modules: ['deckFlow'], locale: 'en' });
     const steps = timeline.getSteps();
 
-    // 1. Draw move (deck -> hand) fades in smoothly and holds full-brightness blue #38bdf8
+    // 1. Draw move (deck -> hand): blue #38bdf8 fades in smoothly, peaks, and fades out by step end
     const drawMoveStep = steps.find(
       (s) =>
         s.sourceEvent?.type === 'card_move' &&
@@ -506,6 +513,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
         s.sourceEvent.info.dest === 'hand',
     );
     expect(drawMoveStep).toBeDefined();
+
     const mockDrawFadeIn = createMockCanvasContext();
     renderFrame(mockDrawFadeIn.ctx, timeline.evaluateStepFrame(drawMoveStep!.stepIndex, 0.1), cfg);
     expect(
@@ -520,7 +528,19 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       mockDraw.strokes.some((st) => st.strokeStyle === '#38bdf8' && st.globalAlpha === 1 && st.lineWidth === 2.5),
     ).toBe(true);
 
-    // 2. Non-draw bulk move (hand -> discarded) has NO pale lavender highlight (and no stray card highlight when stack is empty)
+    const mockDrawFadeOut = createMockCanvasContext();
+    renderFrame(mockDrawFadeOut.ctx, timeline.evaluateStepFrame(drawMoveStep!.stepIndex, 0.9), cfg);
+    expect(
+      mockDrawFadeOut.strokes.some(
+        (st) => st.strokeStyle === '#38bdf8' && st.globalAlpha > 0 && st.globalAlpha < 1,
+      ),
+    ).toBe(true);
+
+    const mockDrawDone = createMockCanvasContext();
+    renderFrame(mockDrawDone.ctx, timeline.evaluateStepFrame(drawMoveStep!.stepIndex, 1), cfg);
+    expect(mockDrawDone.strokes.some((st) => st.strokeStyle === '#38bdf8')).toBe(false);
+
+    // 2. Non-draw bulk move (hand -> discarded) has NO pale lavender, blue, or orange highlights
     const discardMoveStep = steps.find(
       (s) =>
         (s.sourceEvent?.type === 'bulk_card_transfer' &&
@@ -536,9 +556,18 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(mockDiscard.strokes.some((st) => st.strokeStyle === '#38bdf8')).toBe(false);
     expect(mockDiscard.strokes.some((st) => st.strokeStyle === '#f97316')).toBe(false);
 
-    // 3. Smooth color transition blue (#38bdf8) -> orange (#f97316) on BURST_2 action_start, plus nested stack & fade-out
+    // 3. Stack highlights & bright-orange cursor gliding
     const burstStart = steps.find(
       (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'BURST_2',
+    );
+    const manaDraw = steps.find(
+      (s) =>
+        s.sourceEvent?.type === 'card_move' &&
+        s.sourceEvent.info.actionId === 'MANA_REDUCE' &&
+        s.sourceEvent.info.dest === 'hand',
+    );
+    const manaStart = steps.find(
+      (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'MANA_REDUCE',
     );
     const bulletStart = steps.find(
       (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
@@ -550,32 +579,66 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       (s) => s.sourceEvent?.type === 'action_end' && s.sourceEvent.info.actionId === 'BURST_2',
     );
     expect(burstStart).toBeDefined();
+    expect(manaDraw).toBeDefined();
+    expect(manaStart).toBeDefined();
     expect(bulletStart).toBeDefined();
     expect(bulletEnd).toBeDefined();
     expect(burstEnd).toBeDefined();
 
-    // Mid-transition during BURST_2 action_start: stroke color smoothly interpolates between #38bdf8 and #f97316
-    const mockMorph = createMockCanvasContext();
-    renderFrame(mockMorph.ctx, timeline.evaluateStepFrame(burstStart!.stepIndex, 0.5), cfg);
-    const cardMorphStrokes = mockMorph.strokes.filter(
+    // No blue-to-orange color morphing on BURST_2 action_start; both bright & dim orange fade in cleanly
+    const mockBurstEnter = createMockCanvasContext();
+    renderFrame(mockBurstEnter.ctx, timeline.evaluateStepFrame(burstStart!.stepIndex, 0.5), cfg);
+    const cardMorphStrokes = mockBurstEnter.strokes.filter(
       (st) =>
         st.lineWidth === 2.5 &&
         st.strokeStyle !== '#4ade80' &&
         st.strokeStyle !== '#38bdf8' &&
         st.strokeStyle !== '#f97316',
     );
-    expect(cardMorphStrokes.length).toBeGreaterThanOrEqual(1);
+    expect(cardMorphStrokes).toHaveLength(0);
+    expect(
+      mockBurstEnter.strokes.some(
+        (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha > 0 && st.globalAlpha < 1,
+      ),
+    ).toBe(true);
 
-    // Outer BURST_2 active alone at completion -> 1 full-brightness orange stroke
+    // Layer Z-order when BURST_2 draws MANA_REDUCE: dim orange (lw 2) -> bright orange (lw 2.5) -> blue (#38bdf8)
+    const mockOverlap = createMockCanvasContext();
+    renderFrame(mockOverlap.ctx, timeline.evaluateStepFrame(manaDraw!.stepIndex, 0.5), cfg);
+    const dimIdx = mockOverlap.strokes.findIndex((st) => st.strokeStyle === '#f97316' && st.lineWidth === 2);
+    const brightIdx = mockOverlap.strokes.findIndex((st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5);
+    const blueIdx = mockOverlap.strokes.findIndex((st) => st.strokeStyle === '#38bdf8' && st.lineWidth === 2.5);
+    expect(dimIdx).toBeGreaterThanOrEqual(0);
+    expect(brightIdx).toBeGreaterThan(dimIdx);
+    expect(blueIdx).toBeGreaterThan(brightIdx);
+
+    // Outer BURST_2 active alone at completion -> 1 bright orange (1.0) + 1 dim orange (0.28)
     const sBurstStart = timeline.getStepCompletedState(burstStart!.stepIndex);
     expect(sBurstStart.activeActionStack.map((f) => f.actionId)).toEqual(['BURST_2']);
     const mockOuterOnly = createMockCanvasContext();
     renderFrame(mockOuterOnly.ctx, timeline.evaluateStepFrame(burstStart!.stepIndex, 1), cfg);
     const outerOrange = mockOuterOnly.strokes.filter((st) => st.strokeStyle === '#f97316');
-    expect(outerOrange.filter((st) => st.globalAlpha === 1)).toHaveLength(1);
-    expect(outerOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(0);
+    const burstBoxX = outerOrange.find((st) => st.globalAlpha === 1 && st.lineWidth === 2.5)!.x!;
+    expect(outerOrange.filter((st) => st.globalAlpha === 1 && st.lineWidth === 2.5)).toHaveLength(1);
+    expect(outerOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(1);
 
-    // Inner LIGHT_BULLET active while BURST_2 and MANA_REDUCE still open -> newest is 1.0, outer 2 are dimmed (0.28)
+    // While pushing MANA_REDUCE onto non-empty stack: bright orange stays alpha=1.0 and glides rightward from BURST_2 to MANA_REDUCE
+    const mockGlideMid = createMockCanvasContext();
+    renderFrame(mockGlideMid.ctx, timeline.evaluateStepFrame(manaStart!.stepIndex, 0.5), cfg);
+    const glideBright = mockGlideMid.strokes.find(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
+    );
+    expect(glideBright).toBeDefined();
+    expect(glideBright!.x!).toBeGreaterThan(burstBoxX);
+
+    const mockManaDone = createMockCanvasContext();
+    renderFrame(mockManaDone.ctx, timeline.evaluateStepFrame(manaStart!.stepIndex, 1), cfg);
+    const manaBoxX = mockManaDone.strokes.find(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
+    )!.x!;
+    expect(manaBoxX).toBeGreaterThan(glideBright!.x!);
+
+    // Inner LIGHT_BULLET active while BURST_2 and MANA_REDUCE still open -> 1 bright (1.0) + 3 dim (0.28)
     const sBulletStart = timeline.getStepCompletedState(bulletStart!.stepIndex);
     expect(sBulletStart.activeActionStack.map((f) => f.actionId)).toEqual([
       'BURST_2',
@@ -585,17 +648,17 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const mockNested = createMockCanvasContext();
     renderFrame(mockNested.ctx, timeline.evaluateStepFrame(bulletStart!.stepIndex, 1), cfg);
     const nestedOrange = mockNested.strokes.filter((st) => st.strokeStyle === '#f97316');
-    expect(nestedOrange.filter((st) => st.globalAlpha === 1)).toHaveLength(1);
-    expect(nestedOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(2);
+    expect(nestedOrange.filter((st) => st.globalAlpha === 1 && st.lineWidth === 2.5)).toHaveLength(1);
+    expect(nestedOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(3);
 
-    // After LIGHT_BULLET ends, MANA_REDUCE returns to top with full-brightness 1.0 and BURST_2 stays dimmed (0.28)
+    // After LIGHT_BULLET ends, bright orange returns to MANA_REDUCE at alpha=1.0
     const sBulletEnd = timeline.getStepCompletedState(bulletEnd!.stepIndex);
     expect(sBulletEnd.activeActionStack.map((f) => f.actionId)).toEqual(['BURST_2', 'MANA_REDUCE']);
     const mockBackToOuter = createMockCanvasContext();
     renderFrame(mockBackToOuter.ctx, timeline.evaluateStepFrame(bulletEnd!.stepIndex, 1), cfg);
     const backOrange = mockBackToOuter.strokes.filter((st) => st.strokeStyle === '#f97316');
-    expect(backOrange.filter((st) => st.globalAlpha === 1)).toHaveLength(1);
-    expect(backOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(1);
+    expect(backOrange.filter((st) => st.globalAlpha === 1 && st.lineWidth === 2.5)).toHaveLength(1);
+    expect(backOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(2);
 
     // Mid-transition during BURST_2 action_end: orange frame smoothly fades out (0 < alpha < 1)
     const mockFadeOut = createMockCanvasContext();
@@ -610,7 +673,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     renderFrame(mockEmpty.ctx, timeline.evaluateStepFrame(burstEnd!.stepIndex, 1), cfg);
     expect(mockEmpty.strokes.filter((st) => st.strokeStyle === '#f97316')).toHaveLength(0);
 
-    // 4. Verify fade-in & outer dim transition via GAMMA -> LIGHT_BULLET (no prior blue landing frame on LIGHT_BULLET)
+    // 4. Cross-zone cursor glide via GAMMA -> LIGHT_BULLET (from Hand to Deck/Discard and back)
     const gammaTrace = await simulateWand(
       { actionsPerRound: 1, shuffleDeckWhenEmpty: false, manaMax: 500, spells: [{ id: 'GAMMA' }, { id: 'LIGHT_BULLET' }] },
       {},
@@ -623,11 +686,18 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       (s) => s.sourceEvent?.type === 'action_start' && s.sourceEvent.info.actionId === 'LIGHT_BULLET',
     );
     expect(innerStart).toBeDefined();
-    const mockInnerFadeIn = createMockCanvasContext();
-    renderFrame(mockInnerFadeIn.ctx, gammaTl.evaluateStepFrame(innerStart!.stepIndex, 0.5), cfg);
-    const innerFadingOranges = mockInnerFadeIn.strokes.filter((st) => st.strokeStyle === '#f97316');
-    expect(innerFadingOranges.length).toBe(2);
-    expect(innerFadingOranges.every((st) => st.globalAlpha > 0.28 && st.globalAlpha < 1)).toBe(true);
+    const mockInnerGlide = createMockCanvasContext();
+    renderFrame(mockInnerGlide.ctx, gammaTl.evaluateStepFrame(innerStart!.stepIndex, 0.5), cfg);
+    expect(
+      mockInnerGlide.strokes.some(
+        (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
+      ),
+    ).toBe(true);
+    expect(
+      mockInnerGlide.strokes.some(
+        (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2 && Math.abs(st.globalAlpha - 0.28) < 0.01,
+      ),
+    ).toBe(true);
   });
 
   it('resolves projectile XML sprites with nolla/confusion fallbacks and renders live tree + collapsed summary with ellipsis', async () => {
@@ -1105,5 +1175,104 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     renderFrame(mockWave.ctx, timeline.evaluateStepFrame(bulkDiscardStep!.stepIndex, 0.2), cfg);
     expect(mockWave.strokes.some((st) => st.strokeStyle === '#38bdf8' || st.strokeStyle === '#f97316')).toBe(false);
     expect(mockWave.calls.some((c) => c === 'fillRect' || c === 'fill')).toBe(true);
+  });
+
+  it('pins ancestor chain at top of EvalTree while reserving >=3 rows for active node & siblings', () => {
+    const makeNode = (
+      rowId: string,
+      parentRowId: string | null,
+      actionId: string,
+      castNumber: number,
+      edgeType: CompressedTreeNode['edgeType'],
+      children: CompressedTreeNode[] = [],
+    ): CompressedTreeNode => ({
+      rowId,
+      parentRowId,
+      actionId,
+      castNumber,
+      edgeType,
+      repeatCount: 1,
+      stepIndices: [1],
+      signature: rowId,
+      children,
+    });
+
+    // Build a 15-level deep chain inside Cast @1 + 3 siblings at the bottom, followed by Cast @2
+    const deepSiblings = [
+      makeNode('leaf_1', 'anc_13', 'POLLEN', 1, 'draw'),
+      makeNode('leaf_2', 'anc_13', 'SPITTER', 1, 'draw'),
+      makeNode('leaf_3', 'anc_13', 'ARROW', 1, 'draw'),
+    ];
+    let chain: CompressedTreeNode = makeNode('anc_13', 'anc_12', 'GAMMA', 1, 'divide', deepSiblings);
+    for (let d = 12; d >= 1; d--) {
+      chain = makeNode(
+        `anc_${d}`,
+        d === 1 ? 'cast_1' : `anc_${d - 1}`,
+        'DIVIDE_2',
+        1,
+        'divide',
+        [chain],
+      );
+    }
+
+    const cast1Children: CompressedTreeNode[] = [chain];
+    for (let extra = 1; extra <= 8; extra++) {
+      cast1Children.push(makeNode(`c1_extra_${extra}`, 'cast_1', 'LIGHT_BULLET', 1, 'draw'));
+    }
+
+    const cast2Child = makeNode('c2_child', 'cast_2', 'REGENERATION_FIELD', 2, 'draw');
+    const trees: CompressedTreeNode[] = [
+      makeNode('cast_1', null, 'CAST_ROOT', 1, 'root', cast1Children),
+      makeNode('cast_2', null, 'CAST_ROOT', 2, 'root', [cast2Child]),
+    ];
+
+    const rows = flattenCompressedTreeRows(trees);
+    const rowHeight = 26;
+
+    // 1. Shallow depth (anc_3, 4 ancestors = cast_1, anc_1, anc_2, anc_3) in 300px viewport: all pinned, no sticky scroll
+    const shallowLayout = computeEvalTreeStickyLayout(rows, 'anc_4', 300, rowHeight);
+    expect(shallowLayout.ancestorRows.map((r) => r.rowId)).toEqual(['cast_1', 'anc_1', 'anc_2', 'anc_3']);
+    expect(shallowLayout.stickyHeight).toBe(4 * rowHeight);
+    expect(shallowLayout.pinnedScrollY).toBe(0);
+    expect(shallowLayout.bodyHeight).toBeGreaterThanOrEqual(3 * rowHeight);
+
+    // 2. Deep nesting (14 ancestors) in 260px (10 rows) viewport:
+    //    reserves 3 rows (78px) for siblings, pins 7 nearest ancestors (182px), scrolls away 7 farthest
+    const deepLayout = computeEvalTreeStickyLayout(rows, 'leaf_3', 260, rowHeight);
+    expect(deepLayout.ancestorRows).toHaveLength(14);
+    expect(deepLayout.stickyHeight).toBe(7 * rowHeight);
+    expect(deepLayout.bodyHeight).toBe(3 * rowHeight);
+    expect(deepLayout.pinnedScrollY).toBe(7 * rowHeight);
+
+    // 3. Multi-cast boundary (Cast @2 first child): Cast @2 pinned at top, body scrolls past Cast @2 so no duplicate Cast @2 row appears
+    const cast2Layout = computeEvalTreeStickyLayout(rows, 'c2_child', 260, rowHeight);
+    expect(cast2Layout.ancestorRows.map((r) => r.rowId)).toEqual(['cast_2']);
+    expect(cast2Layout.stickyHeight).toBe(rowHeight);
+    const cast2Idx = rows.findIndex((r) => r.rowId === 'cast_2');
+    const c2ChildIdx = rows.findIndex((r) => r.rowId === 'c2_child');
+    const cast2BodyY = cast2Idx * rowHeight - cast2Layout.bodyScrollY;
+    const c2ChildBodyY = c2ChildIdx * rowHeight - cast2Layout.bodyScrollY;
+    expect(cast2BodyY).toBeLessThanOrEqual(0);
+    expect(c2ChildBodyY).toBeGreaterThanOrEqual(cast2Layout.stickyHeight);
+
+    // 4. Render test: sticky backdrop #111827 + soft shadow strips render without crashing
+    const state = createInitialStageState({
+      visibleModules: ['evalTree'],
+      compressedTrees: trees,
+      activeTreeRowId: 'leaf_3',
+    });
+    const sample: StepFrameSample = {
+      stepIndex: 1,
+      progress: 1,
+      completed: true,
+      preState: state,
+      postState: state,
+      activeOps: [],
+      easing: 'linear',
+    };
+    const mock = createMockCanvasContext(480, 320);
+    renderFrame(mock.ctx, sample, createDefaultRenderConfig({ width: 480, height: 320, modules: ['evalTree'], locale: 'en' }));
+    expect(mock.fills.some((f) => f.fillStyle === '#111827')).toBe(true);
+    expect(mock.fills.some((f) => f.fillStyle.startsWith('rgba(4, 7, 14,'))).toBe(true);
   });
 });

@@ -253,14 +253,6 @@ export function applyStepOpsToState(
         if (next.deck.length > 0 && fromIndex >= 0 && fromIndex < next.deck.length) {
           const [card] = next.deck.splice(fromIndex, 1);
           getZoneList(next, toZone).push(card);
-          if (toZone === 'hand') {
-            next.landingHighlight = {
-              instanceId: card.instanceId,
-              color: op.highlightColor ?? '#38bdf8',
-              alpha: 1,
-              lineWidth: 2.5,
-            };
-          }
         }
         break;
       }
@@ -274,16 +266,6 @@ export function applyStepOpsToState(
           const [card] = src.splice(fromIndex, 1);
           const toIndex = typeof p.toIndex === 'number' ? p.toIndex : dst.length;
           dst.splice(Math.max(0, Math.min(toIndex, dst.length)), 0, card);
-          const isDrawMove =
-            typeof p.isDraw === 'boolean' ? p.isDraw : fromZone === 'deck' && toZone === 'hand';
-          if (isDrawMove) {
-            next.landingHighlight = {
-              instanceId: card.instanceId,
-              color: op.highlightColor ?? '#38bdf8',
-              alpha: 1,
-              lineWidth: 2.5,
-            };
-          }
         }
         break;
       }
@@ -371,12 +353,6 @@ export function applyStepOpsToState(
         const card = p.card as CardInstance | undefined;
         if (card) {
           next.hand.push({ ...card, isAlwaysCast: true });
-          next.landingHighlight = {
-            instanceId: card.instanceId,
-            color: op.highlightColor ?? '#2dd4bf',
-            alpha: 1,
-            lineWidth: 2.5,
-          };
         }
         break;
       }
