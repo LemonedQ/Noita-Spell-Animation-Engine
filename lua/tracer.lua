@@ -195,14 +195,14 @@ function __mae_register_custom_spell(def)
   action_obj.name = def.name or def.id
   action_obj.description = def.description or ""
   action_obj.sprite = def.sprite or "data/ui_gfx/gun_actions/light_bullet.png"
-  action_obj.type = def.type or ACTION_TYPE_PROJECTILE
+  action_obj.type = def.type ~= nil and def.type or ACTION_TYPE_PROJECTILE
   action_obj.mana = def.mana ~= nil and def.mana or 10
   action_obj.max_uses = def.maxUses ~= nil and def.maxUses or -1
-  action_obj.recursive = false
+  action_obj.recursive = def.recursive == true
   action_obj.related_projectiles = def.relatedProjectiles
   action_obj.original_action = fn
   action_obj.action = fn
-  __mae_wrap_action(action_obj, false)
+  __mae_wrap_action(action_obj, false, true)
 
   if existing == nil then
     __raw_table_insert(actions, action_obj)
@@ -1013,6 +1013,7 @@ local function install_traced_callbacks(tracer)
     if tracer.in_order_deck or tracer.suppress_zone_watch then
       return __raw_table_remove(t, index)
     end
+    index = index or #t
     local table_name = nil
     if t == discarded then table_name = "discarded"
     elseif t == hand then table_name = "hand"

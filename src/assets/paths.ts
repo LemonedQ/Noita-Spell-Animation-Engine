@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getRegisteredModDirs } from '../mods/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -38,7 +39,18 @@ export function resolveAssetPaths(options?: {
     options?.noitaDir ?? process.env.NOITA_DIR ?? path.join(workspaceRoot, 'Noita'),
   );
   const luaDir = path.join(packageRoot, 'lua');
-  const modDirs = (options?.modDirs ?? []).map((dir) => path.resolve(dir));
+  const modDirSet = new Set<string>();
+  for (const dir of options?.modDirs ?? []) {
+    modDirSet.add(path.resolve(dir));
+  }
+  for (const dir of getRegisteredModDirs()) {
+    modDirSet.add(path.resolve(dir));
+  }
+  const builtinModsDir = path.join(packageRoot, 'mods');
+  if (fs.existsSync(builtinModsDir) && fs.statSync(builtinModsDir).isDirectory()) {
+    modDirSet.add(builtinModsDir);
+  }
+  const modDirs = Array.from(modDirSet);
 
   return {
     packageRoot,
@@ -61,19 +73,20 @@ export function resolveVirtualPath(
 
   // Check mod directories first if path does not start with data/ or if mod overrides data/
   for (const modDir of paths.modDirs) {
-    const candidateMod = path.resolve(modDir, normalized);
-    if (candidateMod.startsWith(modDir) && fs.existsSync(candidateMod) && fs.statSync(candidateMod).isFile()) {
-      return candidateMod;
-    }
+    const candidates: string[] = [path.resolve(modDir, normalized)];
     if (normalized.startsWith('data/')) {
-      const stripped = normalized.slice('data/'.length);
-      const candidateOverride = path.resolve(modDir, stripped);
-      if (
-        candidateOverride.startsWith(modDir) &&
-        fs.existsSync(candidateOverride) &&
-        fs.statSync(candidateOverride).isFile()
-      ) {
-        return candidateOverride;
+      candidates.push(path.resolve(modDir, normalized.slice('data/'.length)));
+    }
+    if (normalized.startsWith('mods/')) {
+      candidates.push(path.resolve(modDir, normalized.slice('mods/'.length)));
+      const modPrefix = `mods/${path.basename(modDir)}/`;
+      if (normalized.startsWith(modPrefix)) {
+        candidates.push(path.resolve(modDir, normalized.slice(modPrefix.length)));
+      }
+    }
+    for (const candidate of candidates) {
+      if (candidate.startsWith(modDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
       }
     }
   }

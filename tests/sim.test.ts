@@ -7,7 +7,13 @@ import {
   formatCompressedTreeText,
   getSpellCatalog,
   getWorkspaceRoot,
+  registerModSpell,
+  resolveAssetPaths,
+  resolveVirtualPath,
   simulateWand,
+  SpellType,
+  TranslationStore,
+  unregisterModSpell,
 } from '../src/index.js';
 
 describe('NoitaMAE Lua Simulation Core', () => {
@@ -670,6 +676,122 @@ table.insert(actions, {
       expect(range.events.map((e) => e.type)).toEqual(bounded.events.map((e) => e.type));
     } finally {
       session.dispose();
+    }
+  });
+
+  it('registers built-in nobys_things DRAW_EAT via Mod Spell Registry, resolves sprite/aliases, and simulates self-discard/wrap/copy-safety', async () => {
+    const catalog = await getSpellCatalog();
+    const drawEat = catalog.find((s) => s.id === 'DRAW_EAT');
+    expect(drawEat).toBeDefined();
+    expect(drawEat?.modId).toBe('nobys_things');
+    expect(drawEat?.type).toBe(SpellType.OTHER);
+    expect(drawEat?.mana).toBe(0);
+    expect(drawEat?.maxUses).toBe(-1);
+    expect(drawEat?.nameEn).toBe('Eat 1 draw');
+    expect(drawEat?.nameZh).toBe('吃掉1次抽取');
+    expect(drawEat?.sprite).toBe('mods/nobys_things/mod_data/images/ui_gfx/eat_draw.png');
+
+    const paths = resolveAssetPaths();
+    const spriteFile = resolveVirtualPath(drawEat!.sprite, paths);
+    expect(spriteFile).not.toBeNull();
+    expect(fs.existsSync(spriteFile!)).toBe(true);
+
+    const translations = new TranslationStore();
+    expect(translations.resolveSpellIdByName('Eat 1 draw')).toBe('DRAW_EAT');
+    expect(translations.resolveSpellIdByName('吃掉1次抽取')).toBe('DRAW_EAT');
+
+    // 1. Multicast self-discard: BURST_2 draws DRAW_EAT -> DRAW_EAT self-discards -> draws LIGHT_BULLET
+    const selfDiscardTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        spells: [{ id: 'BURST_2' }, { id: 'DRAW_EAT' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 100 },
+    );
+    const drawEatStartIdx = selfDiscardTrace.events.findIndex(
+      (e) => e.type === 'action_start' && e.info.actionId === 'DRAW_EAT',
+    );
+    const drawEatEndIdx = selfDiscardTrace.events.findIndex(
+      (e) => e.type === 'action_end' && e.info.actionId === 'DRAW_EAT',
+    );
+    expect(drawEatStartIdx).toBeGreaterThanOrEqual(0);
+    expect(drawEatEndIdx).toBeGreaterThan(drawEatStartIdx + 1);
+    const selfDiscardMove = selfDiscardTrace.events[drawEatStartIdx + 1];
+    expect(selfDiscardMove.type).toBe('card_move');
+    expect(selfDiscardMove.info.actionId).toBe('DRAW_EAT');
+    expect(selfDiscardMove.info.source).toBe('hand');
+    expect(selfDiscardMove.info.dest).toBe('discarded');
+    expect(selfDiscardMove.info.isDraw).toBe(false);
+    expect(selfDiscardMove.hand.map((c) => c.actionId)).toEqual(['BURST_2']);
+    expect(selfDiscardMove.discarded.map((c) => c.actionId)).toEqual(['DRAW_EAT']);
+
+    // 2. Multicast wrap: BURST_3 draws DRAW_EAT (self-discards) -> LIGHT_BULLET -> wraps DRAW_EAT and casts it again
+    const wrapTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        spells: [{ id: 'BURST_3' }, { id: 'DRAW_EAT' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 120 },
+    );
+    const drawEatExecs = wrapTrace.events.filter(
+      (e) => e.type === 'action_start' && e.info.actionId === 'DRAW_EAT',
+    );
+    expect(drawEatExecs).toHaveLength(2);
+    expect(wrapTrace.events.some((e) => e.type === 'card_move' && e.info.actionId === 'DRAW_EAT' && e.info.isWrap === true)).toBe(true);
+
+    // 3. Copy safety: TAU copies DRAW_EAT while hand[#hand] is TAU, so TAU stays in hand
+    const copyTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        spells: [{ id: 'TAU' }, { id: 'DRAW_EAT' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 120 },
+    );
+    const copyDiscardMoves = copyTrace.events.filter(
+      (e) => e.type === 'card_move' && e.info.source === 'hand' && e.info.dest === 'discarded' && e.info.actionId === 'TAU',
+    );
+    // TAU only leaves hand at end-of-cast cleanup (single card or bulk), never inside DRAW_EAT copy
+    const firstDrawEatEnd = copyTrace.events.findIndex(
+      (e) => e.type === 'action_end' && e.info.actionId === 'DRAW_EAT',
+    );
+    expect(firstDrawEatEnd).toBeGreaterThan(0);
+    expect(copyTrace.events[firstDrawEatEnd].hand.map((c) => c.actionId)).toContain('TAU');
+    expect(copyDiscardMoves.every((_, idx) => idx >= 0)).toBe(true);
+
+    // 4. Programmatic registerModSpell / unregisterModSpell / includeRegisteredMods: false
+    registerModSpell({
+      id: 'PROGRAMMATIC_SPARK',
+      modId: 'unit_test_mod',
+      name: 'Programmatic Spark',
+      nameZh: '编程火花',
+      type: SpellType.PROJECTILE,
+      mana: 5,
+      luaActionCode: 'add_projectile("data/entities/projectiles/deck/light_bullet.xml")',
+    });
+    try {
+      const regCatalog = await getSpellCatalog();
+      expect(regCatalog.some((s) => s.id === 'PROGRAMMATIC_SPARK' && s.modId === 'unit_test_mod')).toBe(true);
+
+      const isolatedCatalog = await getSpellCatalog({
+        mods: { includeRegisteredMods: false },
+      });
+      expect(isolatedCatalog.some((s) => s.id === 'PROGRAMMATIC_SPARK')).toBe(false);
+      expect(isolatedCatalog.some((s) => s.id === 'DRAW_EAT')).toBe(false);
+
+      const progTrace = await simulateWand(
+        { actionsPerRound: 1, manaMax: 100, spells: [{ id: 'PROGRAMMATIC_SPARK' }] },
+        {},
+        { maxCasts: 1 },
+      );
+      expect(progTrace.projectileGroups[0].projectiles).toContain('data/entities/projectiles/deck/light_bullet.xml');
+    } finally {
+      unregisterModSpell('PROGRAMMATIC_SPARK');
     }
   });
 });

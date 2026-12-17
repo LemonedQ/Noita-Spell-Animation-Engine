@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRegisteredModSpell, getRegisteredModSpells } from '../mods/index.js';
 import type { Locale, SpellDefinition } from '../types/index.js';
 
 interface TranslationEntry {
@@ -373,6 +374,12 @@ export class TranslationStore {
       return nameKey;
     }
 
+    const modSpell = getRegisteredModSpell(actionId);
+    if (modSpell) {
+      if (locale === 'zh-cn' && modSpell.nameZh) return modSpell.nameZh;
+      if (modSpell.name) return modSpell.name;
+    }
+
     if (locale === 'zh-cn' && BUILTIN_ZH_LABELS[actionId]) {
       return BUILTIN_ZH_LABELS[actionId];
     }
@@ -406,6 +413,18 @@ export class TranslationStore {
       const reversed = `${parts[1]} ${parts[0]}`;
       const revHit = this.nameToActionId.get(reversed);
       if (revHit) return revHit;
+    }
+
+    // Fallback for dynamically registered mod spells & aliases
+    for (const modSpell of getRegisteredModSpells()) {
+      if (
+        this.normalizeLookup(modSpell.id) === normalized ||
+        (modSpell.name && this.normalizeLookup(modSpell.name) === normalized) ||
+        (modSpell.nameZh && this.normalizeLookup(modSpell.nameZh) === normalized) ||
+        (modSpell.aliases?.some((a) => this.normalizeLookup(a) === normalized) ?? false)
+      ) {
+        return modSpell.id;
+      }
     }
 
     return upper;

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { LuaFactory, type LuaEngine } from 'wasmoon';
 import { resolveAssetPaths, resolveVirtualPath, type AssetPaths } from '../assets/paths.js';
+import { resolveEffectiveModConfig } from '../mods/index.js';
 import type { ModConfig } from '../types/index.js';
 
 export interface LuaRuntime {
@@ -37,10 +38,11 @@ export async function createNoitaLuaRuntime(options?: {
   noitaDir?: string;
   mods?: ModConfig;
 }): Promise<LuaRuntime> {
+  const effectiveMods = resolveEffectiveModConfig(options?.mods);
   const paths = resolveAssetPaths({
     dataDir: options?.dataDir,
     noitaDir: options?.noitaDir,
-    modDirs: options?.mods?.modDirs,
+    modDirs: effectiveMods.modDirs,
   });
 
   const factory = new LuaFactory();
@@ -60,9 +62,9 @@ export async function createNoitaLuaRuntime(options?: {
   await engine.doString(fakeEngineCode);
   await engine.doString(tracerCode);
 
-  if (options?.mods?.luaAppendFiles) {
+  if (effectiveMods.luaAppendFiles && effectiveMods.luaAppendFiles.length > 0) {
     const registerCustomOrRun = engine.global.get('dofile') as (p: string) => void;
-    for (const file of options.mods.luaAppendFiles) {
+    for (const file of effectiveMods.luaAppendFiles) {
       const norm = file.replace(/\\/g, '/');
       if (fs.existsSync(norm)) {
         const code = fs.readFileSync(norm, 'utf8');
@@ -75,9 +77,9 @@ export async function createNoitaLuaRuntime(options?: {
     refreshActions();
   }
 
-  if (options?.mods?.customSpells) {
+  if (effectiveMods.customSpells && effectiveMods.customSpells.length > 0) {
     const registerSpell = engine.global.get('__mae_register_custom_spell') as (def: unknown) => void;
-    for (const custom of options.mods.customSpells) {
+    for (const custom of effectiveMods.customSpells) {
       registerSpell(custom);
     }
   }

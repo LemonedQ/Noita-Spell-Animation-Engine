@@ -1551,4 +1551,49 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(impTl.getStepCompletedState(4).activeTreeRowId).toBe('n2');
     expect(impTl.getStepCompletedState(5).activeTreeRowId).toBeNull();
   });
+
+  it('compiles and renders DRAW_EAT self-discard inside multicast with exact StageState parity', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        spells: [{ id: 'BURST_2' }, { id: 'DRAW_EAT' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 100 },
+    );
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['deckFlow', 'evalTree', 'evalStack'],
+        pacing: 'normal',
+        speed: 1,
+      });
+    });
+
+    for (const step of timeline.getSteps()) {
+      const ev = step.sourceEvent;
+      if (!ev) continue;
+      const st = timeline.getStepCompletedState(step.stepIndex);
+      expect(st.deck.map((c) => c.instanceId)).toEqual(ev.deck.map((c) => c.instanceId));
+      expect(st.hand.map((c) => c.instanceId)).toEqual(ev.hand.map((c) => c.instanceId));
+      expect(st.discarded.map((c) => c.instanceId)).toEqual(ev.discarded.map((c) => c.instanceId));
+    }
+
+    const selfDiscardStep = timeline
+      .getSteps()
+      .find(
+        (s) =>
+          s.sourceEvent?.type === 'card_move' &&
+          s.sourceEvent.info.actionId === 'DRAW_EAT' &&
+          s.sourceEvent.info.source === 'hand' &&
+          s.sourceEvent.info.dest === 'discarded',
+      );
+    expect(selfDiscardStep).toBeDefined();
+
+    const mockMid = createMockCanvasContext(1280, 720);
+    const cfg = createDefaultRenderConfig({ modules: ['deckFlow', 'evalTree', 'evalStack'], locale: 'en' });
+    renderFrame(mockMid.ctx, timeline.evaluateStepFrame(selfDiscardStep!.stepIndex, 0.5), cfg);
+    expect(mockMid.calls.length).toBeGreaterThan(0);
+  });
 });

@@ -509,7 +509,8 @@ program
     const limit = Math.max(1, Number(opts.limit ?? 30));
     const shown = filtered.slice(0, limit);
     for (const s of shown) {
-      console.log(`${s.id.padEnd(28)} | ${s.nameZh.padEnd(18)} | ${s.nameEn.padEnd(28)} | mana=${s.mana} | uses=${s.maxUses}`);
+      const modSuffix = s.modId ? ` | mod=${s.modId}` : '';
+      console.log(`${s.id.padEnd(28)} | ${s.nameZh.padEnd(18)} | ${s.nameEn.padEnd(28)} | mana=${s.mana} | uses=${s.maxUses}${modSuffix}`);
     }
     console.log(`Total matched: ${filtered.length} (showing ${shown.length})`);
   });

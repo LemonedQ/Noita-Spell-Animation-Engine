@@ -1,5 +1,6 @@
 import { resolveAssetPaths, getBackgroundSpritePath } from '../assets/index.js';
 import { TranslationStore } from '../assets/translations.js';
+import { resolveEffectiveModConfig } from '../mods/index.js';
 import type {
   BulkTransferItem,
   BulkTransferKind,
@@ -350,15 +351,18 @@ function cloneProjectileGroups(groups: ProjectileGroup[]): ProjectileGroup[] {
 }
 
 export async function getSpellCatalog(options?: SimulationOptions): Promise<SpellDefinition[]> {
+  const effectiveMods = resolveEffectiveModConfig(options?.mods);
+  const customById = new Map((effectiveMods.customSpells ?? []).map((s) => [s.id, s]));
   const runtime = await createNoitaLuaRuntime({
     dataDir: options?.dataDir,
     noitaDir: options?.noitaDir,
-    mods: options?.mods,
+    mods: effectiveMods,
   });
   try {
     const paths = resolveAssetPaths({
       dataDir: options?.dataDir,
       noitaDir: options?.noitaDir,
+      modDirs: effectiveMods.modDirs,
     });
     const translations = new TranslationStore(paths.noitaDir);
     const getCatalog = runtime.engine.global.get('__mae_get_spell_catalog') as () => unknown;
@@ -368,11 +372,13 @@ export async function getSpellCatalog(options?: SimulationOptions): Promise<Spel
       const id = String(item.id ?? '');
       const nameKey = String(item.nameKey ?? '');
       const type = Number(item.type ?? 0) as SpellType;
+      const modDef = customById.get(id);
       return {
         id,
+        modId: modDef?.modId,
         nameKey,
-        nameEn: translations.resolveSpellName(id, nameKey, 'en'),
-        nameZh: translations.resolveSpellName(id, nameKey, 'zh-cn'),
+        nameEn: modDef?.name ?? translations.resolveSpellName(id, nameKey, 'en'),
+        nameZh: modDef?.nameZh ?? translations.resolveSpellName(id, nameKey, 'zh-cn'),
         descriptionKey: String(item.descriptionKey ?? ''),
         type,
         mana: Number(item.mana ?? 10),

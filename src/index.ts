@@ -1,6 +1,7 @@
 export * from './types/index.js';
 export * from './assets/index.js';
 export * from './sim/index.js';
+export * from './mods/index.js';
 export * from './parsers/index.js';
 export * from './engine/index.js';
 export * from './primitives/index.js';

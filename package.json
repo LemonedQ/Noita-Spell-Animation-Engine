@@ -17,6 +17,10 @@
       "types": "./dist/sim/index.d.ts",
       "default": "./dist/sim/index.js"
     },
+    "./mods": {
+      "types": "./dist/mods/index.d.ts",
+      "default": "./dist/mods/index.js"
+    },
     "./parsers": {
       "types": "./dist/parsers/index.d.ts",
       "default": "./dist/parsers/index.js"

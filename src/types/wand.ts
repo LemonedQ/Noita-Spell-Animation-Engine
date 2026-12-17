@@ -66,18 +66,34 @@ export interface EnvConfig {
 
 export interface CustomSpellDef {
   id: string;
+  modId?: string;
   name?: string;
+  nameZh?: string;
+  aliases?: string[];
   description?: string;
   type: number;
   mana?: number;
   maxUses?: number;
+  recursive?: boolean;
   sprite?: string;
+  sourceUrl?: string;
   relatedProjectiles?: string[];
   /** Lua function body or function(...) ... end code string executed for this spell. */
   luaActionCode?: string;
 }
 
+export interface ModSpellPack {
+  modId: string;
+  name?: string;
+  sourceUrl?: string;
+  modDir?: string;
+  luaAppendFiles?: string[];
+  spells?: CustomSpellDef[];
+}
+
 export interface ModConfig {
+  /** Whether built-in and programmatically registered mod packs/spells are included (default true). */
+  includeRegisteredMods?: boolean;
   /** Extra Lua files to append via ModLuaFileAppend or execute after gun.lua loads. */
   luaAppendFiles?: string[];
   /** Additional asset root directories for mod sprites and scripts. */

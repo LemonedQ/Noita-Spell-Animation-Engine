@@ -15,6 +15,7 @@ export type SpellType = (typeof SpellType)[keyof typeof SpellType];
 
 export interface SpellDefinition {
   id: string;
+  modId?: string;
   nameKey: string;
   nameEn: string;
   nameZh: string;
