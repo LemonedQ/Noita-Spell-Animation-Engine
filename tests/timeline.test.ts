@@ -4,8 +4,8 @@ import {
   buildSceneTimeline,
   compileWandTrace,
   computeEvalStackScroll,
+  computeEvalTreeAnchorScrollY,
   computeEvalTreeScrollY,
-  computeEvalTreeStickyLayout,
   computeModuleLayouts,
   CONFUSION_FALLBACK_SPRITE,
   createDefaultRenderConfig,
@@ -21,6 +21,7 @@ import {
   renderFullCompressedTree,
   resolveAssetPaths,
   resolveProjectileIconInfo,
+  resolveTreeNodeTarget,
   simulateWand,
   TranslationStore,
   type CastStateSnapshot,
@@ -1300,7 +1301,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(mockWave.calls.some((c) => c === 'fillRect' || c === 'fill')).toBe(true);
   });
 
-  it('pins ancestor chain at top of EvalTree while reserving >=3 rows for active node & siblings', () => {
+  it('scrolls EvalTree only on new node overflow with zero auto-highlight, and supports manual node focus (rowId / path / null)', async () => {
     const makeNode = (
       rowId: string,
       parentRowId: string | null,
@@ -1320,82 +1321,234 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       children,
     });
 
-    // Build a 15-level deep chain inside Cast @1 + 3 siblings at the bottom, followed by Cast @2
-    const deepSiblings = [
-      makeNode('leaf_1', 'anc_13', 'POLLEN', 1, 'draw'),
-      makeNode('leaf_2', 'anc_13', 'SPITTER', 1, 'draw'),
-      makeNode('leaf_3', 'anc_13', 'ARROW', 1, 'draw'),
-    ];
-    let chain: CompressedTreeNode = makeNode('anc_13', 'anc_12', 'GAMMA', 1, 'divide', deepSiblings);
-    for (let d = 12; d >= 1; d--) {
-      chain = makeNode(
-        `anc_${d}`,
-        d === 1 ? 'cast_1' : `anc_${d - 1}`,
-        'DIVIDE_2',
-        1,
-        'divide',
-        [chain],
-      );
-    }
-
-    const cast1Children: CompressedTreeNode[] = [chain];
-    for (let extra = 1; extra <= 8; extra++) {
-      cast1Children.push(makeNode(`c1_extra_${extra}`, 'cast_1', 'LIGHT_BULLET', 1, 'draw'));
-    }
-
-    const cast2Child = makeNode('c2_child', 'cast_2', 'REGENERATION_FIELD', 2, 'draw');
-    const trees: CompressedTreeNode[] = [
-      makeNode('cast_1', null, 'CAST_ROOT', 1, 'root', cast1Children),
-      makeNode('cast_2', null, 'CAST_ROOT', 2, 'root', [cast2Child]),
+    const structuredTrees: CompressedTreeNode[] = [
+      makeNode('cast_1', null, 'CAST_ROOT', 1, 'root', [
+        makeNode('r1', 'cast_1', 'TAU', 1, 'draw', [
+          makeNode('r2', 'r1', 'DIVIDE_3', 1, 'copy', [
+            makeNode('r3', 'r2', 'PINGPONG_PATH', 1, 'divide'),
+          ]),
+          makeNode('r4', 'r1', 'DIVIDE_3', 1, 'divide', [
+            makeNode('r5', 'r4', 'LIFETIME_DOWN', 1, 'divide', [
+              makeNode('r6', 'r5', 'DIVIDE_10', 1, 'draw', [
+                makeNode('r7', 'r6', 'PINGPONG_PATH', 1, 'divide'),
+              ]),
+              makeNode('r8', 'r5', 'ADD_DEATH_TRIGGER', 1, 'trigger'),
+            ]),
+          ]),
+        ]),
+      ]),
+      makeNode('cast_2', null, 'CAST_ROOT', 2, 'root', [
+        makeNode('r9', 'cast_2', 'REGENERATION_FIELD', 2, 'draw'),
+      ]),
     ];
 
-    const rows = flattenCompressedTreeRows(trees);
-    const rowHeight = 26;
+    // 1. Target resolution: Option A (exact rowId), Option B (semantic path selector), and null
+    expect(resolveTreeNodeTarget(structuredTrees, null)).toBeNull();
+    expect(resolveTreeNodeTarget(structuredTrees, '')).toBeNull();
+    expect(resolveTreeNodeTarget(structuredTrees, 'r3')).toBe('r3');
+    expect(resolveTreeNodeTarget(structuredTrees, 'cast_2')).toBe('cast_2');
+    expect(resolveTreeNodeTarget(structuredTrees, '@1/TAU/DIVIDE_3[2]/LIFETIME_DOWN')).toBe('r5');
+    expect(resolveTreeNodeTarget(structuredTrees, '**/DIVIDE_10/PINGPONG_PATH')).toBe('r7');
+    expect(resolveTreeNodeTarget(structuredTrees, '**/TRG:ADD_DEATH_TRIGGER')).toBe('r8');
+    expect(resolveTreeNodeTarget(structuredTrees, '**/PINGPONG_PATH#2')).toBe('r7');
+    expect(resolveTreeNodeTarget(structuredTrees, '@2')).toBe('cast_2');
 
-    // 1. Shallow depth (anc_3, 4 ancestors = cast_1, anc_1, anc_2, anc_3) in 300px viewport: all pinned, no sticky scroll
-    const shallowLayout = computeEvalTreeStickyLayout(rows, 'anc_4', 300, rowHeight);
-    expect(shallowLayout.ancestorRows.map((r) => r.rowId)).toEqual(['cast_1', 'anc_1', 'anc_2', 'anc_3']);
-    expect(shallowLayout.stickyHeight).toBe(4 * rowHeight);
-    expect(shallowLayout.pinnedScrollY).toBe(0);
-    expect(shallowLayout.bodyHeight).toBeGreaterThanOrEqual(3 * rowHeight);
+    // formatCompressedTreeText with showIds: true prints [rowId]
+    const textWithIds = formatCompressedTreeText(structuredTrees, { showIds: true });
+    expect(textWithIds).toContain('[cast_1]');
+    expect(textWithIds).toContain('[r1]');
+    expect(textWithIds).toContain('[r7]');
 
-    // 2. Deep nesting (14 ancestors) in 260px (10 rows) viewport:
-    //    reserves 3 rows (78px) for siblings, pins 7 nearest ancestors (182px), scrolls away 7 farthest
-    const deepLayout = computeEvalTreeStickyLayout(rows, 'leaf_3', 260, rowHeight);
-    expect(deepLayout.ancestorRows).toHaveLength(14);
-    expect(deepLayout.stickyHeight).toBe(7 * rowHeight);
-    expect(deepLayout.bodyHeight).toBe(3 * rowHeight);
-    expect(deepLayout.pinnedScrollY).toBe(7 * rowHeight);
+    // 2. Default compiled trace has zero sticky scroll backdrop/shadow, zero auto-highlight, and overflow-only reveal scroll
+    const spells = Array.from({ length: 16 }, (_, i) => ({
+      id: i % 2 === 0 ? 'LIGHT_BULLET' : 'SPITTER',
+    }));
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 16,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 5000,
+        capacity: 16,
+        spells,
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
 
-    // 3. Multi-cast boundary (Cast @2 first child): Cast @2 pinned at top, body scrolls past Cast @2 so no duplicate Cast @2 row appears
-    const cast2Layout = computeEvalTreeStickyLayout(rows, 'c2_child', 260, rowHeight);
-    expect(cast2Layout.ancestorRows.map((r) => r.rowId)).toEqual(['cast_2']);
-    expect(cast2Layout.stickyHeight).toBe(rowHeight);
-    const cast2Idx = rows.findIndex((r) => r.rowId === 'cast_2');
-    const c2ChildIdx = rows.findIndex((r) => r.rowId === 'c2_child');
-    const cast2BodyY = cast2Idx * rowHeight - cast2Layout.bodyScrollY;
-    const c2ChildBodyY = c2ChildIdx * rowHeight - cast2Layout.bodyScrollY;
-    expect(cast2BodyY).toBeLessThanOrEqual(0);
-    expect(c2ChildBodyY).toBeGreaterThanOrEqual(cast2Layout.stickyHeight);
-
-    // 4. Render test: sticky backdrop #111827 + soft shadow strips render without crashing
-    const state = createInitialStageState({
-      visibleModules: ['evalTree'],
-      compressedTrees: trees,
-      activeTreeRowId: 'leaf_3',
+    const defaultTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['evalTree'],
+        pacing: 'normal',
+        speed: 1,
+      });
     });
-    const sample: StepFrameSample = {
-      stepIndex: 1,
-      progress: 1,
-      completed: true,
-      preState: state,
-      postState: state,
-      activeOps: [],
-      easing: 'linear',
-    };
-    const mock = createMockCanvasContext(480, 320);
-    renderFrame(mock.ctx, sample, createDefaultRenderConfig({ width: 480, height: 320, modules: ['evalTree'], locale: 'en' }));
-    expect(mock.fills.some((f) => f.fillStyle === '#111827')).toBe(true);
-    expect(mock.fills.some((f) => f.fillStyle.startsWith('rgba(4, 7, 14,'))).toBe(true);
+
+    for (let s = 0; s <= defaultTl.totalSteps; s++) {
+      const st = defaultTl.getStepCompletedState(s);
+      expect(st.activeTreeRowId).toBeNull();
+    }
+
+    const rowHeight = 26;
+    const viewportH = 130; // Fits 5 rows cleanly; 6th row overflows
+    const cfgSmall = createDefaultRenderConfig({
+      width: 480,
+      height: 180,
+      modules: ['evalTree'],
+      locale: 'en',
+    });
+    const innerH = computeModuleLayouts(480, 180, ['evalTree']).evalTree!.height - 36;
+    expect(innerH).toBe(82); // Fits 3 rows cleanly; 4th row overflows
+
+    const defaultSteps = defaultTl.getSteps();
+    // No highlight fills or sticky backdrop anywhere during default render
+    for (const step of defaultSteps) {
+      const mock = createMockCanvasContext(480, 180);
+      renderFrame(mock.ctx, defaultTl.evaluateStepFrame(step.stepIndex, 1), cfgSmall);
+      expect(mock.fills.some((f) => f.fillStyle === '#111827')).toBe(false);
+      expect(mock.fills.some((f) => f.fillStyle.startsWith('rgba(4, 7, 14,'))).toBe(false);
+      expect(mock.fills.some((f) => f.fillStyle === 'rgba(56, 189, 248, 0.24)')).toBe(false);
+      expect(mock.fills.some((f) => f.fillStyle === 'rgba(45, 212, 191, 0.25)')).toBe(false);
+    }
+
+    // Overflow-only reveal scroll verification using anchor scroll helper
+    const flat16 = flattenCompressedTreeRows(
+      defaultTl.getStepCompletedState(defaultTl.totalSteps).compressedTrees,
+    );
+    expect(flat16.length).toBeGreaterThanOrEqual(16);
+    // Rows fitting in 130px (rows 0..4) have scrollY = 0
+    expect(
+      computeEvalTreeAnchorScrollY(
+        flat16.slice(0, 5),
+        { rowId: flat16[4].rowId, mode: 'reveal' },
+        viewportH,
+        rowHeight,
+      ),
+    ).toBe(0);
+    // 6th row (index 5) reveals minimally at 6*26 - 130 = 26
+    expect(
+      computeEvalTreeAnchorScrollY(
+        flat16.slice(0, 6),
+        { rowId: flat16[5].rowId, mode: 'reveal' },
+        viewportH,
+        rowHeight,
+      ),
+    ).toBe(26);
+
+    // Non-node-adding steps (card_move, action_end) preserve identical scrollY
+    const cardMoveStep = defaultSteps.find(
+      (s) => s.sourceEvent?.type === 'card_move' && s.stepIndex > 10,
+    );
+    expect(cardMoveStep).toBeDefined();
+    const moveSample = defaultTl.evaluateStepFrame(cardMoveStep!.stepIndex, 1);
+    const preRowsMove = flattenCompressedTreeRows(moveSample.preState.compressedTrees);
+    const postRowsMove = flattenCompressedTreeRows(moveSample.postState.compressedTrees);
+    expect(
+      computeEvalTreeAnchorScrollY(preRowsMove, moveSample.preState.evalTreeScrollAnchor, viewportH, rowHeight),
+    ).toBe(
+      computeEvalTreeAnchorScrollY(postRowsMove, moveSample.postState.evalTreeScrollAnchor, viewportH, rowHeight),
+    );
+
+    // 3. Declarative treeFocusCues: exact step focus without adding steps, scroll stays frozen while new nodes grow, and null resumes reveal
+    const actionStarts = defaultSteps.filter((s) => s.sourceEvent?.type === 'action_start');
+    expect(actionStarts.length).toBeGreaterThanOrEqual(14);
+    const focusStep = actionStarts[6].sourceEvent!.stepIndex; // ~8 rows exist
+    const clearStep = actionStarts[12].sourceEvent!.stepIndex; // several new nodes appeared in between
+    const afterClearStep = actionStarts[14].sourceEvent!.stepIndex;
+
+    const cueTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['evalTree'],
+        pacing: 'normal',
+        speed: 1,
+        treeFocusCues: [
+          { step: focusStep, target: 'r6' },
+          { step: clearStep, target: null },
+        ],
+      });
+    });
+
+    // No extra steps added by declarative cues
+    expect(cueTl.totalSteps).toBe(defaultTl.totalSteps);
+
+    const focusedState = cueTl.getStepCompletedState(focusStep);
+    expect(focusedState.activeTreeRowId).toBe('r6');
+    const focusedScroll = computeEvalTreeAnchorScrollY(
+      flattenCompressedTreeRows(focusedState.compressedTrees),
+      focusedState.evalTreeScrollAnchor,
+      viewportH,
+      rowHeight,
+    );
+    expect(focusedScroll).toBeGreaterThan(0);
+
+    // Rendering the focused step draws the blue row highlight
+    const mockFocused = createMockCanvasContext(480, 180);
+    renderFrame(mockFocused.ctx, cueTl.evaluateStepFrame(focusStep, 1), cfgSmall);
+    expect(mockFocused.fills.some((f) => f.fillStyle === 'rgba(56, 189, 248, 0.24)')).toBe(true);
+
+    // While highlighted, subsequent new nodes cause 0px scroll movement (even with growing tree below r6)
+    const midHoldStep = actionStarts[10].sourceEvent!.stepIndex;
+    const heldState = cueTl.getStepCompletedState(midHoldStep);
+    expect(heldState.activeTreeRowId).toBe('r6');
+    expect(heldState.compressedTrees[0].children.length).toBeGreaterThan(
+      focusedState.compressedTrees[0].children.length,
+    );
+    const heldScroll = computeEvalTreeAnchorScrollY(
+      flattenCompressedTreeRows(heldState.compressedTrees),
+      heldState.evalTreeScrollAnchor,
+      viewportH,
+      rowHeight,
+    );
+    expect(heldScroll).toBe(focusedScroll);
+
+    // Clearing via target: null removes highlight without jumping scroll immediately
+    const clearedState = cueTl.getStepCompletedState(clearStep);
+    expect(clearedState.activeTreeRowId).toBeNull();
+    const clearedScroll = computeEvalTreeAnchorScrollY(
+      flattenCompressedTreeRows(clearedState.compressedTrees),
+      clearedState.evalTreeScrollAnchor,
+      viewportH,
+      rowHeight,
+    );
+    expect(clearedScroll).toBe(focusedScroll);
+
+    // New node arriving after clearing resumes overflow reveal scrolling
+    const resumedState = cueTl.getStepCompletedState(afterClearStep);
+    expect(resumedState.activeTreeRowId).toBeNull();
+    const resumedScroll = computeEvalTreeAnchorScrollY(
+      flattenCompressedTreeRows(resumedState.compressedTrees),
+      resumedState.evalTreeScrollAnchor,
+      viewportH,
+      rowHeight,
+    );
+    expect(resumedScroll).toBeGreaterThan(clearedScroll);
+
+    // 4. Imperative ctx.anim.focusTreeNode inside defineScene (by path, then null to clear)
+    const scene = defineScene(async (ctx) => {
+      ctx.stage.setVisibleModules(['evalTree']);
+      await ctx.anim.growTreeNode({
+        rowId: 'cast_1',
+        parentRowId: null,
+        actionId: 'CAST_ROOT',
+        edgeType: 'root',
+      });
+      await ctx.anim.growTreeNode({
+        rowId: 'n1',
+        parentRowId: 'cast_1',
+        actionId: 'TAU',
+        edgeType: 'draw',
+      });
+      await ctx.anim.growTreeNode({
+        rowId: 'n2',
+        parentRowId: 'n1',
+        actionId: 'POLLEN',
+        edgeType: 'copy',
+      });
+      await ctx.anim.focusTreeNode({ target: 'TAU/CPY:POLLEN' });
+      await ctx.anim.focusTreeNode({ target: null });
+    });
+    const impTl = await buildSceneTimeline(scene, { pacing: 'normal' });
+    expect(impTl.getStepCompletedState(3).activeTreeRowId).toBeNull();
+    expect(impTl.getStepCompletedState(4).activeTreeRowId).toBe('n2');
+    expect(impTl.getStepCompletedState(5).activeTreeRowId).toBeNull();
   });
 });

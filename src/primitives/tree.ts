@@ -1,4 +1,4 @@
-import type { GrowTreeNodeParams, StepAnimationOp } from '../types/index.js';
+import type { GrowTreeNodeParams, StepAnimationOp, TreeNodeTarget } from '../types/index.js';
 
 export function opGrowTreeNode(params: GrowTreeNodeParams): StepAnimationOp {
   return {
@@ -42,6 +42,14 @@ export function opActivateTreeNode(rowId: string | null): StepAnimationOp {
   return {
     type: 'activate_tree_node',
     payload: { rowId },
+    easing: 'easeOutCubic',
+  };
+}
+
+export function opFocusTreeNode(target: TreeNodeTarget): StepAnimationOp {
+  return {
+    type: 'focus_tree_node',
+    payload: { target },
     easing: 'easeOutCubic',
   };
 }

@@ -7,6 +7,7 @@ import {
   opDiscardHand,
   opDrawSpell,
   opFocusRegion,
+  opFocusTreeNode,
   opFoldTreeSubtree,
   opGrowTreeNode,
   opHideModule,
@@ -214,6 +215,12 @@ export async function buildSceneTimeline(
     incrementTreeRepeat: (p) => makeTask(`incrementTreeRepeat(x${p.repeatCount})`, [opIncrementTreeRepeat(p.rowId, p.repeatCount)], p.duration),
     foldTreeSubtree: (p) => makeTask(`foldTreeSubtree(x${p.repeatCount})`, [opFoldTreeSubtree(p.targetRowId, p.removedRowId, p.repeatCount)], p.duration),
     activateTreeNode: (p) => makeTask('activateTreeNode', [opActivateTreeNode(p.rowId)], p.duration),
+    focusTreeNode: (p) =>
+      makeTask(
+        p.target === null ? 'clearTreeFocus' : `focusTreeNode(${p.target})`,
+        [opFocusTreeNode(p.target)],
+        p.duration,
+      ),
     markRecursionLimit: (p) => makeTask('markRecursionLimit', [opMarkRecursionLimit(p.rowId)], p.duration),
 
     updateCastState: (p) => makeTask('updateCastState', [opUpdateCastState(p.snapshot, p.deltas)], p.duration),

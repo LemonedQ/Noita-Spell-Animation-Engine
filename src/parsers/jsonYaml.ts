@@ -5,6 +5,7 @@ import type {
   RenderConfig,
   SimulationOptions,
   SpellSlot,
+  TreeFocusCue,
   WandConfig,
 } from '../types/index.js';
 import { createDefaultWandConfig } from '../sim/simulator.js';
@@ -15,6 +16,7 @@ export interface MaeProjectConfig {
   mods?: ModConfig;
   sim: SimulationOptions;
   render: RenderConfig;
+  treeFocusCues?: TreeFocusCue[];
 }
 
 function normalizeSpellSlots(raw: unknown): SpellSlot[] {
@@ -98,8 +100,28 @@ export function parseProjectConfig(rawInput: string | Record<string, unknown>, f
   const render = createDefaultRenderConfig(
     obj.render && typeof obj.render === 'object' ? (obj.render as Partial<RenderConfig>) : undefined,
   );
+  let treeFocusCues: TreeFocusCue[] | undefined;
+  if (Array.isArray(obj.treeFocusCues)) {
+    const parsedCues: TreeFocusCue[] = [];
+    for (const item of obj.treeFocusCues) {
+      if (!item || typeof item !== 'object') continue;
+      const cueObj = item as Record<string, unknown>;
+      if (typeof cueObj.step === 'number' && Number.isFinite(cueObj.step)) {
+        const target =
+          cueObj.target === null
+            ? null
+            : typeof cueObj.target === 'string'
+              ? cueObj.target
+              : null;
+        parsedCues.push({ step: cueObj.step, target });
+      }
+    }
+    if (parsedCues.length > 0) {
+      treeFocusCues = parsedCues;
+    }
+  }
 
-  return { wand, env, mods, sim, render };
+  return { wand, env, mods, sim, render, treeFocusCues };
 }
 
 export function serializeConfigToJson(config: MaeProjectConfig): string {

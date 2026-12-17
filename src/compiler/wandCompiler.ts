@@ -1,6 +1,7 @@
 import {
   opAddAlwaysCast,
   opBulkCardTransfer,
+  opFocusTreeNode,
   opMoveCard,
   opRejectCard,
   opRemoveAlwaysCast,
@@ -23,6 +24,7 @@ import type {
   StageState,
   StepAnimationOp,
   TraceEvent,
+  TreeFocusCue,
 } from '../types/index.js';
 import { applyStepOpsToState } from '../engine/stage.js';
 
@@ -106,7 +108,7 @@ export function compileTraceEventToOps(
       ops.push(updateStateOp());
       ops.push({
         type: 'set_compressed_trees',
-        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+        payload: { trees: treesSnapshot, fallbackAnchorRowId: rowId ?? null },
       });
       durationFactor = 0.7;
       break;
@@ -225,7 +227,7 @@ export function compileTraceEventToOps(
       });
       ops.push({
         type: 'set_compressed_trees',
-        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+        payload: { trees: treesSnapshot, fallbackAnchorRowId: rowId ?? null },
       });
       ops.push(updateStateOp());
       ops.push(opSetMana(ev.mana));
@@ -247,7 +249,7 @@ export function compileTraceEventToOps(
       });
       ops.push({
         type: 'set_compressed_trees',
-        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+        payload: { trees: treesSnapshot, fallbackAnchorRowId: rowId ?? null },
       });
       ops.push(updateStateOp());
       durationFactor = 0.65;
@@ -259,7 +261,7 @@ export function compileTraceEventToOps(
       label = `Recursion Limit: ${actionId}`;
       ops.push({
         type: 'set_compressed_trees',
-        payload: { trees: treesSnapshot, activeRowId: rowId ?? null },
+        payload: { trees: treesSnapshot, fallbackAnchorRowId: rowId ?? null },
       });
       ops.push({
         type: 'set_status_banner',
@@ -471,6 +473,14 @@ export async function compileWandTrace(
   const baseDur = getPacingStepDuration(options.pacing ?? 'normal', options.speed ?? 1.0);
   const compressor = new OnlineTreeCompressor();
   const alwaysCastLookup = new Map(trace.alwaysCasts.map((c) => [c.instanceId, c]));
+  const cuesByStep = new Map<number, TreeFocusCue[]>();
+  if (options.treeFocusCues) {
+    for (const cue of options.treeFocusCues) {
+      const list = cuesByStep.get(cue.step) ?? [];
+      list.push(cue);
+      cuesByStep.set(cue.step, list);
+    }
+  }
 
   for (const ev of trace.events) {
     if (ev.type === 'cast_start' && options.hooks?.onCastStart) {
@@ -486,6 +496,12 @@ export async function compileWandTrace(
       trace.projectileGroups,
       alwaysCastLookup,
     );
+    const matchingCues = cuesByStep.get(ev.stepIndex);
+    if (matchingCues) {
+      for (const cue of matchingCues) {
+        ops.push(opFocusTreeNode(cue.target));
+      }
+    }
     const stepDur =
       fixedDurationSec !== undefined
         ? fixedDurationSec / Math.max(0.1, options.speed ?? 1.0)

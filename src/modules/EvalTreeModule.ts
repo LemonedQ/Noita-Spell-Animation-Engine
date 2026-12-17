@@ -3,6 +3,7 @@ import type { TranslationStore } from '../assets/translations.js';
 import type {
   CompressedTreeNode,
   EdgeType,
+  EvalTreeScrollAnchor,
   LayoutRect,
   Locale,
   MaeCanvasContext,
@@ -71,99 +72,35 @@ export function flattenCompressedTreeRows(roots: CompressedTreeNode[]): FlatTree
   return rows;
 }
 
-export interface EvalTreeStickyLayout {
-  ancestorRows: FlatTreeRow[];
-  stickyHeight: number;
-  pinnedScrollY: number;
-  bodyTop: number;
-  bodyHeight: number;
-  bodyScrollY: number;
-}
-
 /**
- * Computes VS Code-style sticky ancestor scroll layout:
- * pins the active node's ancestor chain at the top while always reserving
- * at least 3 rows of viewport height for the active node and its siblings.
+ * Computes scrollY for either centering a manually focused node ('center')
+ * or minimally revealing a newly added node at the bottom edge ('reveal').
  */
-export function computeEvalTreeStickyLayout(
+export function computeEvalTreeAnchorScrollY(
   rows: FlatTreeRow[],
-  activeRowId: string | null,
+  anchor: EvalTreeScrollAnchor | null,
   viewportHeight: number,
   rowHeight: number,
-): EvalTreeStickyLayout {
-  if (rows.length === 0 || !activeRowId) {
-    return {
-      ancestorRows: [],
-      stickyHeight: 0,
-      pinnedScrollY: 0,
-      bodyTop: 0,
-      bodyHeight: Math.max(rowHeight, viewportHeight),
-      bodyScrollY: 0,
-    };
+): number {
+  if (rows.length === 0 || !anchor) return 0;
+  const effectiveRows =
+    anchor.lockedRowCount !== undefined
+      ? Math.min(rows.length, anchor.lockedRowCount)
+      : rows.length;
+  const maxScroll = Math.max(0, effectiveRows * rowHeight - viewportHeight);
+  if (maxScroll === 0) return 0;
+
+  const idx = rows.findIndex((r) => r.rowId === anchor.rowId);
+  if (idx < 0) return 0;
+
+  if (anchor.mode === 'center') {
+    const rowCenterY = idx * rowHeight + rowHeight / 2;
+    const targetScroll = rowCenterY - viewportHeight / 2;
+    return Math.max(0, Math.min(targetScroll, maxScroll));
   }
 
-  const rowById = new Map<string, FlatTreeRow>();
-  const indexById = new Map<string, number>();
-  for (let i = 0; i < rows.length; i++) {
-    rowById.set(rows[i].rowId, rows[i]);
-    indexById.set(rows[i].rowId, i);
-  }
-
-  const activeIdx = indexById.get(activeRowId) ?? -1;
-  if (activeIdx < 0) {
-    return {
-      ancestorRows: [],
-      stickyHeight: 0,
-      pinnedScrollY: 0,
-      bodyTop: 0,
-      bodyHeight: Math.max(rowHeight, viewportHeight),
-      bodyScrollY: 0,
-    };
-  }
-
-  const ancestorsRev: FlatTreeRow[] = [];
-  const visited = new Set<string>();
-  let curParentId = rows[activeIdx].node.parentRowId;
-  while (curParentId && !visited.has(curParentId)) {
-    visited.add(curParentId);
-    const parentRow = rowById.get(curParentId);
-    if (!parentRow) break;
-    ancestorsRev.push(parentRow);
-    curParentId = parentRow.node.parentRowId;
-  }
-  const ancestorRows = ancestorsRev.reverse();
-
-  const minBodyHeight = Math.min(viewportHeight, 3 * rowHeight);
-  const maxPinnedRows = Math.floor(Math.max(0, viewportHeight - minBodyHeight) / rowHeight);
-  const rawAncestorH = ancestorRows.length * rowHeight;
-  const stickyHeight = Math.min(ancestorRows.length, maxPinnedRows) * rowHeight;
-  const pinnedScrollY = Math.max(0, rawAncestorH - stickyHeight);
-
-  const bodyTop = stickyHeight;
-  const bodyHeight = Math.max(rowHeight, viewportHeight - stickyHeight);
-
-  const immediateParent =
-    ancestorRows.length > 0 ? ancestorRows[ancestorRows.length - 1] : null;
-  const parentFlatIdx = immediateParent ? (indexById.get(immediateParent.rowId) ?? -1) : -1;
-  const minBodyScroll =
-    parentFlatIdx >= 0 ? Math.max(0, (parentFlatIdx + 1) * rowHeight - stickyHeight) : 0;
-  const maxBodyScroll = Math.max(
-    minBodyScroll,
-    Math.max(0, rows.length * rowHeight - viewportHeight),
-  );
-
-  const activeCenterY = activeIdx * rowHeight + rowHeight / 2;
-  const idealScroll = activeCenterY - (bodyTop + bodyHeight / 2);
-  const bodyScrollY = Math.max(minBodyScroll, Math.min(idealScroll, maxBodyScroll));
-
-  return {
-    ancestorRows,
-    stickyHeight,
-    pinnedScrollY,
-    bodyTop,
-    bodyHeight,
-    bodyScrollY,
-  };
+  const revealScroll = (idx + 1) * rowHeight - viewportHeight;
+  return Math.max(0, Math.min(revealScroll, maxScroll));
 }
 
 /**
@@ -407,29 +344,24 @@ export function renderEvalTreeModule(
   const preRows = flattenCompressedTreeRows(sample.preState.compressedTrees);
   const postRows = flattenCompressedTreeRows(sample.postState.compressedTrees);
 
-  const preLayout = computeEvalTreeStickyLayout(
-    preRows,
-    sample.preState.activeTreeRowId,
-    inner.height,
-    rowHeight,
-  );
-  const postLayout = computeEvalTreeStickyLayout(
-    postRows,
-    sample.postState.activeTreeRowId,
-    inner.height,
-    rowHeight,
-  );
+  const preAnchor: EvalTreeScrollAnchor | null =
+    sample.preState.evalTreeScrollAnchor ??
+    (sample.preState.activeTreeRowId
+      ? { rowId: sample.preState.activeTreeRowId, mode: 'center' }
+      : null);
+  const postAnchor: EvalTreeScrollAnchor | null =
+    sample.postState.evalTreeScrollAnchor ??
+    (sample.postState.activeTreeRowId
+      ? { rowId: sample.postState.activeTreeRowId, mode: 'center' }
+      : null);
+
+  const preScrollY = computeEvalTreeAnchorScrollY(preRows, preAnchor, inner.height, rowHeight);
+  const postScrollY = computeEvalTreeAnchorScrollY(postRows, postAnchor, inner.height, rowHeight);
   const t = sample.completed ? 1 : applyEasing(sample.progress, sample.easing);
-  const renderStickyH = lerp(preLayout.stickyHeight, postLayout.stickyHeight, t);
-  const renderPinnedScrollY = lerp(preLayout.pinnedScrollY, postLayout.pinnedScrollY, t);
-  const renderBodyScrollY = lerp(preLayout.bodyScrollY, postLayout.bodyScrollY, t);
+  const renderScrollY = lerp(preScrollY, postScrollY, t);
 
   const activeRows = postRows.length > 0 ? postRows : preRows;
   const activeRowId = sample.postState.activeTreeRowId;
-  const displayAncestors =
-    sample.completed || postLayout.ancestorRows.length >= preLayout.ancestorRows.length
-      ? postLayout.ancestorRows
-      : preLayout.ancestorRows;
 
   ctx.save();
   ctx.beginPath();
@@ -437,72 +369,21 @@ export function renderEvalTreeModule(
   ctx.clip();
 
   if (activeRows.length > 0) {
-    // 1. Unpinned scrollable full-tree body below the sticky zone
-    const bodyClipY = inner.y + renderStickyH;
-    const bodyClipH = Math.max(0, inner.height - renderStickyH);
-    if (bodyClipH > 0.5) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(inner.x, bodyClipY, inner.width, bodyClipH);
-      ctx.clip();
-      drawTreeRowsList(
-        ctx,
-        activeRows,
-        inner.x,
-        inner.y,
-        inner.width,
-        rowHeight,
-        renderBodyScrollY,
-        inner.height,
-        activeRowId,
-        config,
-        sprites,
-        catalogMap,
-        translations,
-      );
-      ctx.restore();
-    }
-
-    // 2. Sticky ancestor header zone + soft downward fade shadow (zero hard border lines)
-    if (renderStickyH > 0.5 && displayAncestors.length > 0) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(inner.x, inner.y, inner.width, renderStickyH);
-      ctx.clip();
-
-      ctx.fillStyle = '#111827';
-      ctx.fillRect(
-        Math.round(inner.x),
-        Math.round(inner.y),
-        Math.round(inner.width),
-        Math.ceil(renderStickyH),
-      );
-
-      drawTreeRowsList(
-        ctx,
-        displayAncestors,
-        inner.x,
-        inner.y,
-        inner.width,
-        rowHeight,
-        renderPinnedScrollY,
-        renderStickyH,
-        null,
-        config,
-        sprites,
-        catalogMap,
-        translations,
-      );
-      ctx.restore();
-
-      const shadowY = Math.round(inner.y + renderStickyH);
-      const shadowAlphas = [0.42, 0.28, 0.17, 0.09, 0.03];
-      for (let s = 0; s < shadowAlphas.length; s++) {
-        if (shadowY + s >= inner.y + inner.height) break;
-        ctx.fillStyle = `rgba(4, 7, 14, ${shadowAlphas[s]})`;
-        ctx.fillRect(Math.round(inner.x), shadowY + s, Math.round(inner.width), 1);
-      }
-    }
+    drawTreeRowsList(
+      ctx,
+      activeRows,
+      inner.x,
+      inner.y,
+      inner.width,
+      rowHeight,
+      renderScrollY,
+      inner.height,
+      activeRowId,
+      config,
+      sprites,
+      catalogMap,
+      translations,
+    );
   }
 
   ctx.restore();

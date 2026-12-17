@@ -244,6 +244,7 @@ program
           pacing: renderCfg.pacing,
           speed: renderCfg.speed,
           layoutOverrides: renderCfg.layoutOverrides,
+          treeFocusCues: cfg.treeFocusCues,
         });
       },
       {
@@ -278,6 +279,7 @@ program
   .option('--pacing <preset>', 'Pacing preset: detailed | normal | fast')
   .option('--speed <n>', 'Speed multiplier')
   .option('--locale <locale>', 'Locale: zh-cn | en')
+  .option('--show-ids', 'Include node rowIds in printed compressed tree text')
   .option('--from-step <n>', 'Start step')
   .option('--to-step <n>', 'End step')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
@@ -312,6 +314,7 @@ program
           translations,
           catalogMap,
           truncated: trace.truncated,
+          showIds: Boolean(opts.showIds),
         }),
       );
       return;
@@ -350,6 +353,7 @@ program
   .option('--pacing <preset>', 'Pacing preset: detailed | normal | fast')
   .option('--speed <n>', 'Speed multiplier')
   .option('--locale <locale>', 'Locale: zh-cn | en')
+  .option('--show-ids', 'Include node rowIds in printed compressed tree text')
   .option('-n, --casts <n>', 'Maximum number of casts to simulate')
   .option('--from-step <n>', 'Start step')
   .option('--to-step <n>', 'End step')
@@ -379,6 +383,7 @@ program
           translations,
           catalogMap,
           truncated: trace.truncated,
+          showIds: Boolean(opts.showIds),
         }),
       );
       return;
@@ -411,6 +416,7 @@ program
   .option('-f, --format <format>', 'Tree output format: png | text')
   .option('--bg <color>', 'Background color or "transparent"', 'transparent')
   .option('--locale <locale>', 'Locale: zh-cn | en', 'en')
+  .option('--show-ids', 'Include node rowIds when exporting text tree')
   .option('-n, --casts <n>', 'Maximum number of casts to simulate')
   .option('--max-steps <n>', 'Max simulation steps')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
@@ -461,6 +467,7 @@ program
       background: String(opts.bg ?? 'transparent'),
       locale: (opts.locale as Locale) ?? 'en',
       truncated: trace.truncated,
+      showIds: Boolean(opts.showIds),
       sprites,
       catalogMap,
       translations,

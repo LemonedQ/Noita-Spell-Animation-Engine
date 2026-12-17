@@ -1,4 +1,4 @@
-import { cloneCompressedTrees } from '../sim/treeCompressor.js';
+import { cloneCompressedTrees, resolveTreeNodeTarget } from '../sim/treeCompressor.js';
 import type {
   ActiveActionFrame,
   BulkTransferItem,
@@ -8,11 +8,13 @@ import type {
   CompressedTreeNode,
   EdgeType,
   EnvConfig,
+  EvalTreeScrollAnchor,
   ModuleId,
   ModuleLayoutOverride,
   ProjectileGroup,
   StageState,
   StepAnimationOp,
+  TreeNodeTarget,
   WandConfig,
 } from '../types/index.js';
 
@@ -62,6 +64,9 @@ export function createInitialStageState(overrides?: Partial<StageState>): StageS
     alwaysCasts: overrides?.alwaysCasts ? cloneCards(overrides.alwaysCasts) : [],
     compressedTrees: overrides?.compressedTrees ? cloneCompressedTrees(overrides.compressedTrees) : [],
     activeTreeRowId: overrides?.activeTreeRowId ?? null,
+    evalTreeScrollAnchor: overrides?.evalTreeScrollAnchor
+      ? { ...overrides.evalTreeScrollAnchor }
+      : null,
     evalTreeScrollY: overrides?.evalTreeScrollY ?? 0,
     castState: cloneCastState(overrides?.castState ?? null),
     rootCastState: cloneCastState(overrides?.rootCastState ?? null),
@@ -106,6 +111,18 @@ export function cloneStageState(state: StageState): StageState {
     activeProjectileGroupId: state.activeProjectileGroupId,
     activeCastWait: state.activeCastWait,
   });
+}
+
+function collectTreeRowIdsPreorder(roots: CompressedTreeNode[]): string[] {
+  const ids: string[] = [];
+  const walk = (nodes: CompressedTreeNode[]) => {
+    for (const n of nodes) {
+      ids.push(n.rowId);
+      if (n.children.length > 0) walk(n.children);
+    }
+  };
+  walk(roots);
+  return ids;
 }
 
 function findTreeNode(roots: CompressedTreeNode[], rowId: string): CompressedTreeNode | null {
@@ -405,7 +422,9 @@ export function applyStepOpsToState(
         } else {
           next.compressedTrees.push(node);
         }
-        next.activeTreeRowId = node.rowId;
+        if (next.activeTreeRowId === null) {
+          next.evalTreeScrollAnchor = { rowId: node.rowId, mode: 'reveal' };
+        }
         break;
       }
       case 'increment_tree_repeat': {
@@ -415,7 +434,6 @@ export function applyStepOpsToState(
           target.repeatCount = Number(p.repeatCount ?? target.repeatCount + 1);
           target.stepIndices.push(nextStepIndex);
         }
-        next.activeTreeRowId = rowId;
         break;
       }
       case 'fold_tree_subtree': {
@@ -426,24 +444,67 @@ export function applyStepOpsToState(
           target.repeatCount = Number(p.repeatCount ?? target.repeatCount + 1);
         }
         removeTreeNode(next.compressedTrees, removedRowId);
-        next.activeTreeRowId = targetRowId;
+        if (next.activeTreeRowId === removedRowId) {
+          next.activeTreeRowId = targetRowId;
+        }
+        if (next.evalTreeScrollAnchor?.rowId === removedRowId) {
+          next.evalTreeScrollAnchor = { ...next.evalTreeScrollAnchor, rowId: targetRowId };
+        }
         break;
       }
+      case 'focus_tree_node':
       case 'activate_tree_node': {
-        next.activeTreeRowId = p.rowId ? String(p.rowId) : null;
+        const rawTarget =
+          op.type === 'focus_tree_node'
+            ? ((p.target as TreeNodeTarget) ?? null)
+            : ((p.rowId as TreeNodeTarget) ?? null);
+        if (rawTarget === null) {
+          next.activeTreeRowId = null;
+        } else {
+          const resolved = resolveTreeNodeTarget(next.compressedTrees, rawTarget);
+          if (resolved !== null) {
+            next.activeTreeRowId = resolved;
+            next.evalTreeScrollAnchor = {
+              rowId: resolved,
+              mode: 'center',
+              lockedRowCount: collectTreeRowIdsPreorder(next.compressedTrees).length,
+            };
+          }
+        }
         break;
       }
       case 'mark_recursion_limit': {
         const rowId = String(p.rowId);
         const target = findTreeNode(next.compressedTrees, rowId);
         if (target) target.recursionLimited = true;
-        next.activeTreeRowId = rowId;
         break;
       }
       case 'set_compressed_trees': {
+        const beforeIds = new Set(collectTreeRowIdsPreorder(next.compressedTrees));
         next.compressedTrees = cloneCompressedTrees((p.trees as CompressedTreeNode[]) ?? []);
-        if (p.activeRowId !== undefined) {
-          next.activeTreeRowId = p.activeRowId ? String(p.activeRowId) : null;
+        const afterOrder = collectTreeRowIdsPreorder(next.compressedTrees);
+        const afterSet = new Set(afterOrder);
+        const addedRowIds = afterOrder.filter((id) => !beforeIds.has(id));
+        const rawFallback =
+          typeof p.fallbackAnchorRowId === 'string' && p.fallbackAnchorRowId
+            ? p.fallbackAnchorRowId
+            : null;
+        const fallbackId = rawFallback && afterSet.has(rawFallback) ? rawFallback : null;
+
+        if (next.activeTreeRowId && !afterSet.has(next.activeTreeRowId)) {
+          next.activeTreeRowId = fallbackId;
+        }
+        if (next.evalTreeScrollAnchor && !afterSet.has(next.evalTreeScrollAnchor.rowId)) {
+          const remapped = fallbackId ?? (afterOrder.length > 0 ? afterOrder[afterOrder.length - 1] : null);
+          next.evalTreeScrollAnchor = remapped
+            ? { ...next.evalTreeScrollAnchor, rowId: remapped }
+            : null;
+        }
+        if (next.activeTreeRowId === null && addedRowIds.length > 0) {
+          next.evalTreeScrollAnchor = {
+            rowId: addedRowIds[addedRowIds.length - 1],
+            mode: 'reveal',
+          };
         }
         break;
       }

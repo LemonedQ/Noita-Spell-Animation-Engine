@@ -243,6 +243,7 @@ export async function exportTimelineToVideo(
 export interface TreeFileExportOptions extends FullTreeRenderOptions {
   outputPath: string;
   format: 'png' | 'text';
+  showIds?: boolean;
 }
 
 export interface TreeFileExportResult {
@@ -266,6 +267,7 @@ export function exportCompressedTreeToFile(
       translations: options.translations,
       catalogMap: options.catalogMap,
       truncated: options.truncated,
+      showIds: options.showIds,
     });
     fs.writeFileSync(options.outputPath, text, 'utf8');
     const stat = fs.statSync(options.outputPath);

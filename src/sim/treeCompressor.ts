@@ -1,4 +1,11 @@
-import type { CompressedTreeNode, EdgeType, Locale, SpellDefinition, TraceEvent } from '../types/index.js';
+import type {
+  CompressedTreeNode,
+  EdgeType,
+  Locale,
+  SpellDefinition,
+  TraceEvent,
+  TreeNodeTarget,
+} from '../types/index.js';
 import type { TranslationStore } from '../assets/translations.js';
 
 interface OpenFrame {
@@ -268,6 +275,7 @@ export interface TreeTextFormatOptions {
   translations?: TranslationStore;
   catalogMap?: Map<string, SpellDefinition>;
   truncated?: boolean;
+  showIds?: boolean;
 }
 
 export function formatCompressedTreeText(
@@ -316,7 +324,8 @@ export function formatCompressedTreeText(
   const walk = (node: CompressedTreeNode, prefix: string, isLast: boolean) => {
     const branch = isLast ? '└── ' : '├── ';
     const repeatSuffix = node.repeatCount > 1 ? ` × ${node.repeatCount}` : '';
-    const label = `${formatBadge(node)}${getLabel(node.actionId)}${repeatSuffix}`;
+    const idSuffix = options.showIds ? ` [${node.rowId}]` : '';
+    const label = `${formatBadge(node)}${getLabel(node.actionId)}${repeatSuffix}${idSuffix}`;
     lines.push(`${prefix}${branch}${label}`);
 
     const childPrefix = prefix + (isLast ? '    ' : '│   ');
@@ -326,8 +335,9 @@ export function formatCompressedTreeText(
   };
 
   for (const root of roots) {
-    const castHeader =
+    const baseHeader =
       locale === 'zh-cn' ? `施法轮次 @${root.castNumber}` : `Cast @${root.castNumber}`;
+    const castHeader = options.showIds ? `${baseHeader} [${root.rowId}]` : baseHeader;
     lines.push(castHeader);
     for (let i = 0; i < root.children.length; i++) {
       walk(root.children[i], '', i === root.children.length - 1);
@@ -343,4 +353,214 @@ export function formatCompressedTreeText(
   }
 
   return lines.join('\n');
+}
+
+const EDGE_ALIAS_MAP: Record<string, EdgeType> = {
+  DRAW: 'draw',
+  TRG: 'trigger',
+  TRIGGER: 'trigger',
+  TMR: 'timer',
+  TIMER: 'timer',
+  DTH: 'death_trigger',
+  DEATH: 'death_trigger',
+  DEATH_TRIGGER: 'death_trigger',
+  DIV: 'divide',
+  DIVIDE: 'divide',
+  CPY: 'copy',
+  COPY: 'copy',
+  AC: 'always_cast',
+  ALWAYS_CAST: 'always_cast',
+  ROOT: 'root',
+};
+
+type ParsedPathSegment =
+  | { kind: 'globstar' }
+  | { kind: 'cast'; castNumber: number | null }
+  | { kind: 'node'; edgeType?: EdgeType; actionUpper: string; nth?: number };
+
+interface PathStepEntry {
+  node: CompressedTreeNode;
+  siblings: CompressedTreeNode[];
+}
+
+function findExactRowIdPreorder(roots: CompressedTreeNode[], rowId: string): string | null {
+  for (const root of roots) {
+    if (root.rowId === rowId) return root.rowId;
+    const found = findExactRowIdPreorder(root.children, rowId);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function parsePathSegment(rawSeg: string): ParsedPathSegment | null {
+  if (rawSeg === '**') {
+    return { kind: 'globstar' };
+  }
+  if (rawSeg.startsWith('@')) {
+    const rest = rawSeg.slice(1).trim();
+    if (rest === '*') {
+      return { kind: 'cast', castNumber: null };
+    }
+    const castNum = Number(rest);
+    if (Number.isInteger(castNum) && castNum > 0) {
+      return { kind: 'cast', castNumber: castNum };
+    }
+    return null;
+  }
+
+  let body = rawSeg;
+  let nth: number | undefined;
+  const idxMatch = body.match(/^(.*)\[(\d+)\]$/);
+  if (idxMatch) {
+    body = idxMatch[1];
+    nth = Number(idxMatch[2]);
+    if (!Number.isInteger(nth) || nth < 1) return null;
+  }
+
+  let edgeType: EdgeType | undefined;
+  const colonIdx = body.indexOf(':');
+  if (colonIdx >= 0) {
+    const edgeKey = body.slice(0, colonIdx).trim().toUpperCase();
+    const mapped = EDGE_ALIAS_MAP[edgeKey];
+    if (!mapped) return null;
+    edgeType = mapped;
+    body = body.slice(colonIdx + 1);
+  }
+
+  const actionUpper = body.trim().toUpperCase();
+  if (!actionUpper) return null;
+
+  return { kind: 'node', edgeType, actionUpper, nth };
+}
+
+function matchesBasicNodeSegment(
+  node: CompressedTreeNode,
+  seg: Extract<ParsedPathSegment, { kind: 'node' }>,
+): boolean {
+  if (seg.edgeType !== undefined && node.edgeType !== seg.edgeType) {
+    return false;
+  }
+  if (seg.actionUpper !== '*' && node.actionId.toUpperCase() !== seg.actionUpper) {
+    return false;
+  }
+  return true;
+}
+
+function matchesSegmentAtEntry(entry: PathStepEntry, seg: ParsedPathSegment): boolean {
+  if (seg.kind === 'globstar') return false;
+  if (seg.kind === 'cast') {
+    if (entry.node.edgeType !== 'root') return false;
+    return seg.castNumber === null || entry.node.castNumber === seg.castNumber;
+  }
+  if (!matchesBasicNodeSegment(entry.node, seg)) {
+    return false;
+  }
+  if (seg.nth !== undefined) {
+    let ordinal = 0;
+    for (const sib of entry.siblings) {
+      if (matchesBasicNodeSegment(sib, seg)) {
+        ordinal += 1;
+        if (sib === entry.node) {
+          return ordinal === seg.nth;
+        }
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+function matchPathToSegments(path: PathStepEntry[], segments: ParsedPathSegment[]): boolean {
+  const m = path.length;
+  const n = segments.length;
+  const memo = new Map<number, boolean>();
+
+  const dp = (pi: number, si: number): boolean => {
+    const key = pi * (n + 1) + si;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    let res = false;
+    if (pi === m && si === n) {
+      res = true;
+    } else if (si < n && segments[si].kind === 'globstar') {
+      res = dp(pi, si + 1) || (pi < m && dp(pi + 1, si));
+    } else if (pi < m && si < n) {
+      res = matchesSegmentAtEntry(path[pi], segments[si]) && dp(pi + 1, si + 1);
+    }
+
+    memo.set(key, res);
+    return res;
+  };
+
+  return dp(0, 0);
+}
+
+/**
+ * Resolves a manual EvalTree node target via exact rowId (Option A) or semantic path selector (Option B).
+ * Returns null for null/empty targets or if no node matches.
+ */
+export function resolveTreeNodeTarget(
+  roots: CompressedTreeNode[],
+  target: TreeNodeTarget,
+): string | null {
+  if (target === null) return null;
+  const raw = target.trim();
+  if (!raw) return null;
+
+  // Option A: Exact rowId match (e.g. 'r12', 'cast_1')
+  const exactMatch = findExactRowIdPreorder(roots, raw);
+  if (exactMatch !== null) {
+    return exactMatch;
+  }
+
+  // Option B: Semantic path selector with optional trailing '#N' (1-based overall DFS ordinal)
+  let pathExpr = raw;
+  let globalNth = 1;
+  const globalMatch = pathExpr.match(/^(.*)#(\d+)$/);
+  if (globalMatch) {
+    pathExpr = globalMatch[1].trim();
+    globalNth = Number(globalMatch[2]);
+    if (!Number.isInteger(globalNth) || globalNth < 1 || !pathExpr) {
+      return null;
+    }
+  }
+
+  const rawSegments = pathExpr
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (rawSegments.length === 0) return null;
+
+  const parsedSegments: ParsedPathSegment[] = [];
+  for (const s of rawSegments) {
+    const parsed = parsePathSegment(s);
+    if (!parsed) return null;
+    parsedSegments.push(parsed);
+  }
+
+  const firstSeg = parsedSegments[0];
+  if (firstSeg.kind !== 'globstar' && firstSeg.kind !== 'cast') {
+    if (parsedSegments.length === 1) {
+      parsedSegments.unshift({ kind: 'globstar' });
+    } else {
+      parsedSegments.unshift({ kind: 'cast', castNumber: null });
+    }
+  }
+
+  const matches: string[] = [];
+  const visit = (nodes: CompressedTreeNode[], prefix: PathStepEntry[]) => {
+    for (const node of nodes) {
+      const nextPath: PathStepEntry[] = [...prefix, { node, siblings: nodes }];
+      if (matchPathToSegments(nextPath, parsedSegments)) {
+        matches.push(node.rowId);
+      }
+      if (node.children.length > 0) {
+        visit(node.children, nextPath);
+      }
+    }
+  };
+  visit(roots, []);
+
+  return matches[globalNth - 1] ?? null;
 }

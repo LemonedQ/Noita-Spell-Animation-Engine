@@ -78,6 +78,19 @@ export interface ActiveCastWait {
   manaGain: number;
 }
 
+export type TreeNodeTarget = string | null;
+
+export interface TreeFocusCue {
+  step: number;
+  target: TreeNodeTarget;
+}
+
+export interface EvalTreeScrollAnchor {
+  rowId: string;
+  mode: 'center' | 'reveal';
+  lockedRowCount?: number;
+}
+
 export interface CardHighlightStyle {
   color: string;
   alpha: number;
@@ -104,6 +117,7 @@ export interface StageState {
   alwaysCasts: CardInstance[];
   compressedTrees: CompressedTreeNode[];
   activeTreeRowId: string | null;
+  evalTreeScrollAnchor: EvalTreeScrollAnchor | null;
   evalTreeScrollY: number;
   castState: CastStateSnapshot | null;
   rootCastState: CastStateSnapshot | null;
@@ -141,6 +155,7 @@ export type StepOpType =
   | 'increment_tree_repeat'
   | 'fold_tree_subtree'
   | 'activate_tree_node'
+  | 'focus_tree_node'
   | 'mark_recursion_limit'
   | 'set_compressed_trees'
   | 'update_cast_state'
@@ -207,6 +222,7 @@ export interface CompileOptions {
   speed?: number;
   layoutOverrides?: Partial<Record<ModuleId, ModuleLayoutOverride>>;
   hooks?: CompileHooks;
+  treeFocusCues?: TreeFocusCue[];
 }
 
 export interface SceneStageApi {
@@ -272,6 +288,7 @@ export interface SceneAnimApi {
   incrementTreeRepeat(params: { rowId: string; repeatCount: number; duration?: number }): Promise<void>;
   foldTreeSubtree(params: { targetRowId: string; removedRowId: string; repeatCount: number; duration?: number }): Promise<void>;
   activateTreeNode(params: { rowId: string | null; duration?: number }): Promise<void>;
+  focusTreeNode(params: { target: TreeNodeTarget; duration?: number }): Promise<void>;
   markRecursionLimit(params: { rowId: string; duration?: number }): Promise<void>;
 
   updateCastState(params: { snapshot: CastStateSnapshot; deltas?: CastStateDelta[]; duration?: number }): Promise<void>;
