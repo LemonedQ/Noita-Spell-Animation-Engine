@@ -384,7 +384,7 @@ table.insert(actions, {
           { id: 'ACIDSHOT' },
         ],
       },
-      {},
+      { unlimitedSpells: 'none' },
       { maxSteps: 500, maxCasts: 2, stopOnReload: false },
     );
 
@@ -793,5 +793,32 @@ table.insert(actions, {
     } finally {
       unregisterModSpell('PROGRAMMATIC_SPARK');
     }
+  });
+
+  it('supports 3-state unlimitedSpells mode (none, normal default, all) respecting never_unlimited', async () => {
+    const wand = {
+      actionsPerRound: 2,
+      manaMax: 1000,
+      capacity: 2,
+      spells: [{ id: 'DIVIDE_10' }, { id: 'BLACK_HOLE' }],
+    };
+
+    // Default ('normal'): DIVIDE_10 is infinite (-1), BLACK_HOLE (never_unlimited) stays finite (3 -> 2)
+    const defaultTrace = await simulateWand(wand, {}, { maxCasts: 1, maxSteps: 100 });
+    expect(defaultTrace.startDeck.map((c) => c.usesRemaining)).toEqual([-1, 3]);
+    expect(defaultTrace.events.some((e) => e.type === 'uses_changed' && e.info.usesRemaining === 2)).toBe(true);
+
+    // Explicit 'normal' behaves identically to default
+    const normalTrace = await simulateWand(wand, { unlimitedSpells: 'normal' }, { maxCasts: 1, maxSteps: 100 });
+    expect(normalTrace.startDeck.map((c) => c.usesRemaining)).toEqual([-1, 3]);
+
+    // 'none': both DIVIDE_10 (max_uses 5) and BLACK_HOLE (max_uses 3) stay finite
+    const noneTrace = await simulateWand(wand, { unlimitedSpells: 'none' }, { maxCasts: 1, maxSteps: 100 });
+    expect(noneTrace.startDeck.map((c) => c.usesRemaining)).toEqual([5, 3]);
+
+    // 'all': true unlimited makes BOTH DIVIDE_10 and BLACK_HOLE infinite (-1) with no uses_changed
+    const allTrace = await simulateWand(wand, { unlimitedSpells: 'all' }, { maxCasts: 1, maxSteps: 100 });
+    expect(allTrace.startDeck.map((c) => c.usesRemaining)).toEqual([-1, -1]);
+    expect(allTrace.events.some((e) => e.type === 'uses_changed')).toBe(false);
   });
 });

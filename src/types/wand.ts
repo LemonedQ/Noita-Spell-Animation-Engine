@@ -29,9 +29,30 @@ export interface WandConfig {
   alwaysCasts?: SpellSlot[];
 }
 
+export type UnlimitedSpellsMode = 'none' | 'normal' | 'all';
+
+export function normalizeUnlimitedSpellsMode(
+  raw?: UnlimitedSpellsMode | boolean | string,
+): UnlimitedSpellsMode {
+  if (raw === undefined || raw === null) return 'normal';
+  if (raw === false) return 'none';
+  if (raw === true) return 'normal';
+  const low = String(raw).trim().toLowerCase();
+  if (low === 'none' || low === 'false' || low === '0' || low === 'no' || low === 'off') {
+    return 'none';
+  }
+  if (low === 'all' || low === 'true_unlimited' || low === 'full' || low === '2') {
+    return 'all';
+  }
+  if (low === 'normal' || low === 'true' || low === '1' || low === 'yes' || low === 'on' || low === 'perk') {
+    return 'normal';
+  }
+  return 'normal';
+}
+
 export interface EnvConfig {
-  /** Whether Unlimited Spells perk is active. */
-  unlimitedSpells?: boolean;
+  /** Unlimited Spells mode: 'none' | 'normal' (default; never_unlimited stays finite) | 'all' (true unlimited). */
+  unlimitedSpells?: UnlimitedSpellsMode | boolean;
   /** true = maximize uses, false = zero uses (0), null/undefined = use per-slot usesRemaining. */
   maximizeUses?: boolean | null;
   /** Initial state for GUN_ACTION_IF_HALF_STATUS ("every other" toggle). */
@@ -74,6 +95,7 @@ export interface CustomSpellDef {
   type: number;
   mana?: number;
   maxUses?: number;
+  neverUnlimited?: boolean;
   recursive?: boolean;
   sprite?: string;
   sourceUrl?: string;

@@ -1,8 +1,9 @@
-import type {
-  LayoutRect,
-  MaeCanvasContext,
-  RenderConfig,
-  StepFrameSample,
+import {
+  normalizeUnlimitedSpellsMode,
+  type LayoutRect,
+  type MaeCanvasContext,
+  type RenderConfig,
+  type StepFrameSample,
 } from '../types/index.js';
 import {
   drawModulePanel,
@@ -22,8 +23,16 @@ export function renderEnvParamsModule(
   const theme = resolveTheme(config);
   const env = sample.postState.envParams;
 
+  const unlimitedMode = normalizeUnlimitedSpellsMode(env.unlimitedSpells);
+  const unlimitedLabel =
+    unlimitedMode === 'none'
+      ? localizeLabel(config.locale, '无', 'NONE')
+      : unlimitedMode === 'all'
+        ? localizeLabel(config.locale, '真无限', 'ALL')
+        : localizeLabel(config.locale, '正常', 'NORMAL');
+
   const items: Array<[string, string]> = [
-    [localizeLabel(config.locale, '无限法术', 'Unlimited'), env.unlimitedSpells ? 'ON' : 'OFF'],
+    [localizeLabel(config.locale, '无限法术', 'Unlimited'), unlimitedLabel],
     [
       localizeLabel(config.locale, '每隔一次', 'EveryOther'),
       env.everyOtherState ? '1' : '0',

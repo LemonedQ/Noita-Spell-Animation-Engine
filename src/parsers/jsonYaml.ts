@@ -1,12 +1,13 @@
 import YAML from 'yaml';
-import type {
-  EnvConfig,
-  ModConfig,
-  RenderConfig,
-  SimulationOptions,
-  SpellSlot,
-  TreeFocusCue,
-  WandConfig,
+import {
+  normalizeUnlimitedSpellsMode,
+  type EnvConfig,
+  type ModConfig,
+  type RenderConfig,
+  type SimulationOptions,
+  type SpellSlot,
+  type TreeFocusCue,
+  type WandConfig,
 } from '../types/index.js';
 import { createDefaultWandConfig } from '../sim/simulator.js';
 
@@ -94,7 +95,13 @@ export function parseProjectConfig(rawInput: string | Record<string, unknown>, f
     alwaysCasts,
   });
 
-  const env = (obj.env && typeof obj.env === 'object' ? obj.env : {}) as EnvConfig;
+  const rawEnv = (obj.env && typeof obj.env === 'object' ? obj.env : {}) as Record<string, unknown>;
+  const env: EnvConfig = {
+    ...(rawEnv as EnvConfig),
+    unlimitedSpells: normalizeUnlimitedSpellsMode(
+      rawEnv.unlimitedSpells as EnvConfig['unlimitedSpells'],
+    ),
+  };
   const mods = (obj.mods && typeof obj.mods === 'object' ? obj.mods : undefined) as ModConfig | undefined;
   const sim = (obj.sim && typeof obj.sim === 'object' ? obj.sim : {}) as SimulationOptions;
   const render = createDefaultRenderConfig(

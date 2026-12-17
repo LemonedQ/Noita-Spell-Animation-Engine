@@ -198,6 +198,7 @@ function __mae_register_custom_spell(def)
   action_obj.type = def.type ~= nil and def.type or ACTION_TYPE_PROJECTILE
   action_obj.mana = def.mana ~= nil and def.mana or 10
   action_obj.max_uses = def.maxUses ~= nil and def.maxUses or -1
+  action_obj.never_unlimited = def.neverUnlimited == true
   action_obj.recursive = def.recursive == true
   action_obj.related_projectiles = def.relatedProjectiles
   action_obj.original_action = fn
@@ -1108,6 +1109,21 @@ local function restore_callbacks()
   end
 end
 
+local function resolve_unlimited_mode(env_cfg)
+  if env_cfg == nil then return "normal" end
+  local u = env_cfg.unlimitedSpells
+  if u == nil or u == true then return "normal" end
+  if u == false then return "none" end
+  local low = string.lower(tostring(u))
+  if low == "none" or low == "false" or low == "0" or low == "no" or low == "off" then
+    return "none"
+  end
+  if low == "all" or low == "true_unlimited" or low == "full" or low == "2" then
+    return "all"
+  end
+  return "normal"
+end
+
 local function build_card_instance(action_id, instance_id, uses_remaining, is_always_cast, env_cfg)
   local base = __action_by_id[action_id]
   if base == nil then
@@ -1136,8 +1152,13 @@ local function build_card_instance(action_id, instance_id, uses_remaining, is_al
     else
       cloned.uses_remaining = -1
     end
-    if env_cfg and env_cfg.unlimitedSpells and not base.never_unlimited then
-      cloned.uses_remaining = -1
+    if uses_remaining == nil then
+      local unlimited_mode = resolve_unlimited_mode(env_cfg)
+      if unlimited_mode == "all" then
+        cloned.uses_remaining = -1
+      elseif unlimited_mode == "normal" and not base.never_unlimited then
+        cloned.uses_remaining = -1
+      end
     end
   end
   return cloned

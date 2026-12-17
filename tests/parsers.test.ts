@@ -33,8 +33,13 @@ render:
     expect(cfg.wand.spells).toHaveLength(3);
     expect(cfg.wand.spells[1].id).toBe('LIGHT_BULLET_TRIGGER');
     expect(cfg.wand.spells[2].usesRemaining).toBe(10);
-    expect(cfg.env.unlimitedSpells).toBe(true);
+    expect(cfg.env.unlimitedSpells).toBe('normal');
     expect(cfg.render.modules).toEqual(['deckFlow', 'evalTree']);
+
+    const noneCfg = parseProjectConfig(yamlSrc.replace('unlimitedSpells: true', 'unlimitedSpells: none'), 'yaml');
+    expect(noneCfg.env.unlimitedSpells).toBe('none');
+    const allCfg = parseProjectConfig(yamlSrc.replace('unlimitedSpells: true', 'unlimitedSpells: all'), 'yaml');
+    expect(allCfg.env.unlimitedSpells).toBe('all');
 
     const roundTrip = parseProjectConfig(serializeConfigToJson(cfg), 'json');
     expect(roundTrip.wand.manaMax).toBe(450);
@@ -68,7 +73,11 @@ render:
       { id: 'BURST_3' },
       { id: 'LIGHT_BULLET', usesRemaining: 12 },
     ]);
-    expect(parsed.env.unlimitedSpells).toBe(true);
+    expect(parsed.env.unlimitedSpells).toBe('normal');
+    expect(parseWetCliArgs(['-u', 'none', 'LIGHT_BULLET']).env.unlimitedSpells).toBe('none');
+    expect(parseWetCliArgs(['-u', 'normal', 'LIGHT_BULLET']).env.unlimitedSpells).toBe('normal');
+    expect(parseWetCliArgs(['-u', 'all', 'LIGHT_BULLET']).env.unlimitedSpells).toBe('all');
+    expect(parseWetCliArgs(['LIGHT_BULLET']).env.unlimitedSpells).toBe('normal');
     expect(parsed.env.maximizeUses).toBe(false);
     expect(parsed.env.everyOtherState).toBe(true);
     expect(parsed.env.nextCastDelay).toBe(30);

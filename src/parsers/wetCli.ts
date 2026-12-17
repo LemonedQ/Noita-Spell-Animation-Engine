@@ -1,4 +1,13 @@
-import type { EnvConfig, ModConfig, SimulationMode, SimulationOptions, SpellSlot, WandConfig } from '../types/index.js';
+import {
+  normalizeUnlimitedSpellsMode,
+  type EnvConfig,
+  type ModConfig,
+  type SimulationMode,
+  type SimulationOptions,
+  type SpellSlot,
+  type UnlimitedSpellsMode,
+  type WandConfig,
+} from '../types/index.js';
 import { createDefaultWandConfig } from '../sim/simulator.js';
 import { TranslationStore } from '../assets/translations.js';
 
@@ -65,7 +74,7 @@ export function parseWetCliArgs(
   let manaMax = 200;
   let manaChargeSpeed = 100;
   let spreadDegrees = 0;
-  let unlimitedSpells = false;
+  let unlimitedSpells: UnlimitedSpellsMode = 'normal';
   let maximizeUses: boolean | null = null;
   let everyOtherState = false;
   let nextCastDelay: number | undefined;
@@ -105,11 +114,16 @@ export function parseWetCliArgs(
       case '-u':
       case '--unlimited-spells': {
         if (inlineVal !== undefined) {
-          unlimitedSpells = parseBoolArg(inlineVal);
-        } else if (i + 1 < argv.length && /^(true|false|0|1)$/i.test(argv[i + 1])) {
-          unlimitedSpells = parseBoolArg(argv[++i]);
+          unlimitedSpells = normalizeUnlimitedSpellsMode(inlineVal);
+        } else if (
+          i + 1 < argv.length &&
+          /^(none|normal|all|true_unlimited|full|perk|true|false|yes|no|on|off|0|1|2)$/i.test(
+            argv[i + 1],
+          )
+        ) {
+          unlimitedSpells = normalizeUnlimitedSpellsMode(argv[++i]);
         } else {
-          unlimitedSpells = true;
+          unlimitedSpells = 'normal';
         }
         break;
       }

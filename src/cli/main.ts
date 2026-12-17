@@ -32,19 +32,20 @@ import {
   simulateWand,
 } from '../sim/simulator.js';
 import { formatCompressedTreeText } from '../sim/treeCompressor.js';
-import type {
-  EnvConfig,
-  ExportFormat,
-  Locale,
-  ModConfig,
-  ModuleId,
-  PacingPreset,
-  RenderConfig,
-  SceneBuilder,
-  SimulationOptions,
-  SimulationTrace,
-  SpellDefinition,
-  WandConfig,
+import {
+  normalizeUnlimitedSpellsMode,
+  type EnvConfig,
+  type ExportFormat,
+  type Locale,
+  type ModConfig,
+  type ModuleId,
+  type PacingPreset,
+  type RenderConfig,
+  type SceneBuilder,
+  type SimulationOptions,
+  type SimulationTrace,
+  type SpellDefinition,
+  type WandConfig,
 } from '../types/index.js';
 
 function parseModulesOption(raw?: string): ModuleId[] | undefined {
@@ -191,6 +192,7 @@ program
   .option('--to-step <n>', 'End step index (inclusive)')
   .option('--max-steps <n>', 'Max simulation / step range cap')
   .option('--mode <mode>', 'Simulation mode: bounded | streaming')
+  .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
   .option('--screenshot-step <n>', 'Export single completed integer step as PNG')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
   .option('--noita-dir <dir>', 'Read-only path to Noita installation')
@@ -234,7 +236,10 @@ program
     const { translations, catalogMap, sprites } = await loadCatalogAndTranslations(simOpts, cfg.mods);
     const fromStep = opts.fromStep !== undefined ? Number(opts.fromStep) : undefined;
     const toStep = opts.toStep !== undefined ? Number(opts.toStep) : undefined;
-    const trace = await simulateTraceWithMode(cfg.wand, cfg.env, simOpts, fromStep, toStep);
+    const env: EnvConfig = opts.unlimited !== undefined
+      ? { ...cfg.env, unlimitedSpells: normalizeUnlimitedSpellsMode(opts.unlimited as string) }
+      : cfg.env;
+    const trace = await simulateTraceWithMode(cfg.wand, env, simOpts, fromStep, toStep);
 
     const renderCfg = applyRenderFlags(cfg.render, opts);
     const timeline = await buildSceneTimeline(
@@ -358,6 +363,7 @@ program
   .option('--from-step <n>', 'Start step')
   .option('--to-step <n>', 'End step')
   .option('--max-steps <n>', 'Max simulation steps')
+  .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
   .option('--noita-dir <dir>', 'Read-only path to Noita installation')
   .action(async (templateInput: string, opts: Record<string, unknown>) => {
@@ -373,7 +379,10 @@ program
     };
     const { translations, catalogMap, sprites } = await loadCatalogAndTranslations(simOpts);
     const wand = parseWikiWand2(rawTemplate, translations);
-    const trace = await simulateWand(wand, {}, simOpts);
+    const env: EnvConfig = opts.unlimited !== undefined
+      ? { unlimitedSpells: normalizeUnlimitedSpellsMode(opts.unlimited as string) }
+      : {};
+    const trace = await simulateWand(wand, env, simOpts);
     const locale = (opts.locale as Locale | undefined) ?? 'en';
 
     if (!opts.out) {
@@ -419,12 +428,15 @@ program
   .option('--show-ids', 'Include node rowIds when exporting text tree')
   .option('-n, --casts <n>', 'Maximum number of casts to simulate')
   .option('--max-steps <n>', 'Max simulation steps')
+  .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
   .option('--noita-dir <dir>', 'Read-only path to Noita installation')
   .action(async (input: string, opts: Record<string, unknown>) => {
+    const requestedMaxSteps = opts.maxSteps ? Number(opts.maxSteps) : undefined;
     const simOpts: SimulationOptions = {
       maxCasts: opts.casts ? Number(opts.casts) : undefined,
-      maxSteps: opts.maxSteps ? Number(opts.maxSteps) : undefined,
+      maxSteps: requestedMaxSteps,
+      hardMaxSteps: requestedMaxSteps ? Math.max(10000, requestedMaxSteps) : undefined,
       dataDir: opts.dataDir as string | undefined,
       noitaDir: opts.noitaDir as string | undefined,
     };
@@ -444,11 +456,22 @@ program
         wand = cfg.wand;
         env = cfg.env;
         mods = cfg.mods;
-        simOpts.maxSteps = opts.maxSteps ? Number(opts.maxSteps) : cfg.sim.maxSteps;
+        const cfgMax = opts.maxSteps ? Number(opts.maxSteps) : cfg.sim.maxSteps;
+        simOpts.maxSteps = cfgMax;
+        if (cfgMax) {
+          simOpts.hardMaxSteps = Math.max(10000, cfgMax);
+        }
       }
     } else {
       const preTrans = new TranslationStore(resolveAssetPaths(simOpts).noitaDir);
       wand = parseWikiWand2(input, preTrans);
+    }
+
+    if (opts.unlimited !== undefined) {
+      env = {
+        ...env,
+        unlimitedSpells: normalizeUnlimitedSpellsMode(opts.unlimited as string),
+      };
     }
 
     const { translations, catalogMap, sprites } = await loadCatalogAndTranslations(simOpts, mods);
