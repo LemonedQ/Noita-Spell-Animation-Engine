@@ -317,6 +317,7 @@ export interface TreeTextFormatOptions {
   catalogMap?: Map<string, SpellDefinition>;
   truncated?: boolean;
   showIds?: boolean;
+  detailed?: boolean;
 }
 
 export function formatCompressedTreeText(
@@ -361,9 +362,15 @@ export function formatCompressedTreeText(
 
   const walk = (node: CompressedTreeNode, prefix: string, isLast: boolean) => {
     const branch = isLast ? '└── ' : '├── ';
-    const recSuffix = node.recursionLimited ? ` [r: ${node.recursionLevel ?? 3}]` : '';
+    const recLevel = node.recursionLevel ?? (node.recursionLimited ? 3 : undefined);
+    const recSuffix =
+      recLevel !== undefined && (options.detailed || node.recursionLimited)
+        ? ` [r: ${recLevel}]`
+        : '';
     const iterSuffix =
-      node.iterationLimited && node.iteration !== undefined ? ` [i: ${node.iteration}]` : '';
+      node.iteration !== undefined && (options.detailed || node.iterationLimited)
+        ? ` [i: ${node.iteration}]`
+        : '';
     const repeatSuffix = node.repeatCount > 1 ? ` × ${node.repeatCount}` : '';
     const idSuffix = options.showIds ? ` [${node.rowId}]` : '';
     const label = `${formatBadge(node)}${getLabel(node.actionId)}${recSuffix}${iterSuffix}${repeatSuffix}${idSuffix}`;

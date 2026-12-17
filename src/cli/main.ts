@@ -426,6 +426,7 @@ program
   .option('--bg <color>', 'Background color or "transparent"', 'transparent')
   .option('--locale <locale>', 'Locale: zh-cn | en', 'en')
   .option('--show-ids', 'Include node rowIds when exporting text tree')
+  .option('-d, --detailed', 'Show all r: N recursion and i: M iteration depth badges')
   .option('-n, --casts <n>', 'Maximum number of casts to simulate')
   .option('--max-steps <n>', 'Max simulation steps')
   .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
@@ -491,6 +492,7 @@ program
       locale: (opts.locale as Locale) ?? 'en',
       truncated: trace.truncated,
       showIds: Boolean(opts.showIds),
+      detailed: Boolean(opts.detailed),
       sprites,
       catalogMap,
       translations,

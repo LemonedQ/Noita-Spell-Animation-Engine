@@ -190,6 +190,7 @@ function drawTreeRowsList(
   catalogMap?: Map<string, SpellDefinition>,
   translations?: TranslationStore,
   transparentBackdrop = false,
+  detailed = false,
 ): void {
   const theme = resolveTheme(config);
   const indentW = 20;
@@ -321,9 +322,9 @@ function drawTreeRowsList(
       cursorX += pw + 6;
     };
 
-    // Recursion depth badge (r: N): hidden unless exceeded or focused
+    // Recursion depth badge (r: N): hidden unless detailed, exceeded, or focused
     const recLevel = row.node.recursionLevel ?? (row.node.recursionLimited ? 3 : undefined);
-    if (recLevel !== undefined && (row.node.recursionLimited === true || isActive)) {
+    if (recLevel !== undefined && (detailed || row.node.recursionLimited === true || isActive)) {
       if (row.node.recursionLimited) {
         drawPill(`r: ${recLevel}`, '#351418', theme.accentDanger);
       } else {
@@ -331,8 +332,8 @@ function drawTreeRowsList(
       }
     }
 
-    // Divide iteration depth badge (i: M): hidden unless exceeded or focused
-    if (row.node.iteration !== undefined && (row.node.iterationLimited === true || isActive)) {
+    // Divide iteration depth badge (i: M): hidden unless detailed, exceeded, or focused
+    if (row.node.iteration !== undefined && (detailed || row.node.iterationLimited === true || isActive)) {
       if (row.node.iterationLimited) {
         drawPill(`i: ${row.node.iteration}`, '#351418', theme.accentDanger);
       } else {
@@ -417,6 +418,7 @@ export interface FullTreeRenderOptions {
   monoFontFamily?: string;
   theme?: Partial<RenderConfig['theme']>;
   truncated?: boolean;
+  detailed?: boolean;
   activeRowId?: string | null;
   sprites?: SpriteLoader;
   catalogMap?: Map<string, SpellDefinition>;
@@ -482,6 +484,7 @@ export function renderFullCompressedTree(
     options.catalogMap,
     options.translations,
     background === 'transparent',
+    Boolean(options.detailed),
   );
 
   if (options.truncated) {

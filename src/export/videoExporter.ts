@@ -268,6 +268,7 @@ export function exportCompressedTreeToFile(
       catalogMap: options.catalogMap,
       truncated: options.truncated,
       showIds: options.showIds,
+      detailed: options.detailed,
     });
     fs.writeFileSync(options.outputPath, text, 'utf8');
     const stat = fs.statSync(options.outputPath);

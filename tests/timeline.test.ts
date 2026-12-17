@@ -1746,5 +1746,58 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     );
     expect(x10OnDiv2).toBeDefined();
     expect(x10OnDiv2!.x).toBeGreaterThan(i2Badge!.x);
+
+    // 5. Detailed mode on full-tree export & text export shows ALL r: N and i: M badges without focus
+    const mockRecDetailed = createMockCanvasContext(recMetrics.width, recMetrics.height);
+    renderFullCompressedTree(mockRecDetailed.ctx, recTrace.compressedTrees, {
+      locale: 'en',
+      detailed: true,
+      sprites: mockSprites,
+    });
+    for (const rTag of ['r: 0', 'r: 1', 'r: 2'] as const) {
+      const b = mockRecDetailed.fillTexts.find((t) => t.text === rTag);
+      expect(b).toBeDefined();
+      expect(b!.fillStyle).toBe('#4ade80');
+      expect(b!.globalAlpha).toBe(1);
+    }
+    const r3Detailed = mockRecDetailed.fillTexts.find((t) => t.text === 'r: 3');
+    expect(r3Detailed).toBeDefined();
+    expect(r3Detailed!.fillStyle).toBe('#f87171');
+    expect(r3Detailed!.globalAlpha).toBe(0.5);
+    expect(mockRecDetailed.fillTexts.some((t) => t.text.startsWith('i: '))).toBe(false);
+
+    const mockDivDetailed = createMockCanvasContext(divMetrics.width, divMetrics.height);
+    renderFullCompressedTree(mockDivDetailed.ctx, divTrace.compressedTrees, {
+      locale: 'en',
+      detailed: true,
+      sprites: mockSprites,
+    });
+    for (const iTag of ['i: 1', 'i: 2'] as const) {
+      const b = mockDivDetailed.fillTexts.find((t) => t.text === iTag);
+      expect(b).toBeDefined();
+      expect(b!.fillStyle).toBe('#7dd3fc');
+      expect(b!.globalAlpha).toBe(1);
+    }
+    const i3Detailed = mockDivDetailed.fillTexts.find((t) => t.text === 'i: 3');
+    expect(i3Detailed).toBeDefined();
+    expect(i3Detailed!.fillStyle).toBe('#f87171');
+    expect(i3Detailed!.globalAlpha).toBe(1);
+
+    const detailedRecTxt = formatCompressedTreeText(recTrace.compressedTrees, {
+      locale: 'en',
+      detailed: true,
+    });
+    expect(detailedRecTxt).toContain('[r: 0]');
+    expect(detailedRecTxt).toContain('[r: 1]');
+    expect(detailedRecTxt).toContain('[r: 2]');
+    expect(detailedRecTxt).toContain('[r: 3]');
+
+    const detailedDivTxt = formatCompressedTreeText(divTrace.compressedTrees, {
+      locale: 'en',
+      detailed: true,
+    });
+    expect(detailedDivTxt).toContain('[i: 1]');
+    expect(detailedDivTxt).toContain('[i: 2]');
+    expect(detailedDivTxt).toContain('[i: 3]');
   });
 });
