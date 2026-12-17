@@ -89,6 +89,8 @@ export interface EvalTreeScrollAnchor {
   rowId: string;
   mode: 'center' | 'reveal';
   lockedRowCount?: number;
+  rowIndex?: number;
+  prev?: EvalTreeScrollAnchor | null;
 }
 
 export interface CardHighlightStyle {

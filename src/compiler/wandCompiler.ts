@@ -18,6 +18,7 @@ import type {
   BulkTransferKind,
   CardInstance,
   CompileOptions,
+  CompressedTreeNode,
   ProjectileGroup,
   SceneContext,
   SimulationTrace,
@@ -27,6 +28,18 @@ import type {
   TreeFocusCue,
 } from '../types/index.js';
 import { applyStepOpsToState } from '../engine/stage.js';
+
+function countTreeRows(roots: CompressedTreeNode[]): number {
+  let count = 0;
+  const walk = (nodes: CompressedTreeNode[]) => {
+    for (const n of nodes) {
+      count += 1;
+      if (n.children.length > 0) walk(n.children);
+    }
+  };
+  walk(roots);
+  return count;
+}
 
 function mapCardMoveOp(ev: TraceEvent): StepAnimationOp {
   const info = ev.info;
@@ -55,6 +68,7 @@ export function compileTraceEventToOps(
   compressor: OnlineTreeCompressor,
   accumulatedGroups: ProjectileGroup[],
   alwaysCastLookup?: Map<number, CardInstance>,
+  prevTreeRowCount?: number,
 ): { label: string; ops: StepAnimationOp[]; durationFactor: number; fixedDurationSec?: number } {
   const ops: StepAnimationOp[] = [];
   let label: string = ev.type;
@@ -242,6 +256,7 @@ export function compileTraceEventToOps(
       const actionId = String(ev.info.actionId ?? '');
       const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
       const nodeId = String(ev.info.nodeId ?? '');
+      const nextTreeRowCount = countTreeRows(treesSnapshot);
       label = `End: ${actionId}`;
       ops.push({
         type: 'pop_active_action',
@@ -252,7 +267,10 @@ export function compileTraceEventToOps(
         payload: { trees: treesSnapshot, fallbackAnchorRowId: rowId ?? null },
       });
       ops.push(updateStateOp());
-      durationFactor = 0.65;
+      durationFactor =
+        prevTreeRowCount !== undefined && nextTreeRowCount < prevTreeRowCount
+          ? Math.min(1.45, 0.95 + (prevTreeRowCount - nextTreeRowCount) * 0.04)
+          : 0.65;
       break;
     }
 
@@ -482,6 +500,7 @@ export async function compileWandTrace(
     }
   }
 
+  let prevTreeRowCount = 0;
   for (const ev of trace.events) {
     if (ev.type === 'cast_start' && options.hooks?.onCastStart) {
       await options.hooks.onCastStart(ev.castNumber, ev);
@@ -495,7 +514,9 @@ export async function compileWandTrace(
       compressor,
       trace.projectileGroups,
       alwaysCastLookup,
+      prevTreeRowCount,
     );
+    prevTreeRowCount = countTreeRows(ev.compressedTreesSnapshot ?? compressor.getRoots());
     const matchingCues = cuesByStep.get(ev.stepIndex);
     if (matchingCues) {
       for (const cue of matchingCues) {

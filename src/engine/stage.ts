@@ -125,6 +125,52 @@ function collectTreeRowIdsPreorder(roots: CompressedTreeNode[]): string[] {
   return ids;
 }
 
+function maxAnchorRowIndex(anchor: EvalTreeScrollAnchor | null): number {
+  let cur: EvalTreeScrollAnchor | null | undefined = anchor;
+  let maxIdx = -1;
+  while (cur) {
+    if (cur.mode === 'center') return Infinity;
+    if (typeof cur.rowIndex === 'number' && cur.rowIndex > maxIdx) {
+      maxIdx = cur.rowIndex;
+    }
+    cur = cur.prev;
+  }
+  return maxIdx;
+}
+
+function pushRevealScrollAnchor(
+  prevAnchor: EvalTreeScrollAnchor | null,
+  rowId: string,
+  rowIndex: number,
+): EvalTreeScrollAnchor {
+  if (rowIndex < 0) {
+    return prevAnchor ?? { rowId, mode: 'reveal', rowIndex: 0, prev: null };
+  }
+  if (!prevAnchor || rowIndex >= maxAnchorRowIndex(prevAnchor)) {
+    return { rowId, mode: 'reveal', rowIndex, prev: null };
+  }
+  if (prevAnchor.mode === 'reveal' && prevAnchor.rowIndex === rowIndex) {
+    return prevAnchor;
+  }
+  return { rowId, mode: 'reveal', rowIndex, prev: prevAnchor };
+}
+
+function freezeAnchorIndex(
+  anchor: EvalTreeScrollAnchor | null,
+  rowOrder: string[],
+): EvalTreeScrollAnchor | null {
+  if (!anchor || anchor.rowIndex !== undefined) {
+    return anchor;
+  }
+  const idx = rowOrder.indexOf(anchor.rowId);
+  return {
+    ...anchor,
+    rowIndex: idx >= 0 ? idx : undefined,
+    lockedRowCount:
+      anchor.mode === 'center' ? (anchor.lockedRowCount ?? rowOrder.length) : anchor.lockedRowCount,
+  };
+}
+
 function findTreeNode(roots: CompressedTreeNode[], rowId: string): CompressedTreeNode | null {
   for (const r of roots) {
     if (r.rowId === rowId) return r;
@@ -427,7 +473,12 @@ export function applyStepOpsToState(
           next.compressedTrees.push(node);
         }
         if (next.activeTreeRowId === null) {
-          next.evalTreeScrollAnchor = { rowId: node.rowId, mode: 'reveal' };
+          const order = collectTreeRowIdsPreorder(next.compressedTrees);
+          next.evalTreeScrollAnchor = pushRevealScrollAnchor(
+            next.evalTreeScrollAnchor,
+            node.rowId,
+            order.indexOf(node.rowId),
+          );
         }
         break;
       }
@@ -443,6 +494,8 @@ export function applyStepOpsToState(
       case 'fold_tree_subtree': {
         const targetRowId = String(p.targetRowId);
         const removedRowId = String(p.removedRowId);
+        const beforeOrder = collectTreeRowIdsPreorder(next.compressedTrees);
+        next.evalTreeScrollAnchor = freezeAnchorIndex(next.evalTreeScrollAnchor, beforeOrder);
         const target = findTreeNode(next.compressedTrees, targetRowId);
         if (target) {
           target.repeatCount = Number(p.repeatCount ?? target.repeatCount + 1);
@@ -450,9 +503,6 @@ export function applyStepOpsToState(
         removeTreeNode(next.compressedTrees, removedRowId);
         if (next.activeTreeRowId === removedRowId) {
           next.activeTreeRowId = targetRowId;
-        }
-        if (next.evalTreeScrollAnchor?.rowId === removedRowId) {
-          next.evalTreeScrollAnchor = { ...next.evalTreeScrollAnchor, rowId: targetRowId };
         }
         break;
       }
@@ -467,11 +517,14 @@ export function applyStepOpsToState(
         } else {
           const resolved = resolveTreeNodeTarget(next.compressedTrees, rawTarget);
           if (resolved !== null) {
+            const order = collectTreeRowIdsPreorder(next.compressedTrees);
             next.activeTreeRowId = resolved;
             next.evalTreeScrollAnchor = {
               rowId: resolved,
               mode: 'center',
-              lockedRowCount: collectTreeRowIdsPreorder(next.compressedTrees).length,
+              rowIndex: order.indexOf(resolved),
+              lockedRowCount: order.length,
+              prev: null,
             };
           }
         }
@@ -490,7 +543,10 @@ export function applyStepOpsToState(
         break;
       }
       case 'set_compressed_trees': {
-        const beforeIds = new Set(collectTreeRowIdsPreorder(next.compressedTrees));
+        const beforeOrder = collectTreeRowIdsPreorder(next.compressedTrees);
+        const beforeIds = new Set(beforeOrder);
+        next.evalTreeScrollAnchor = freezeAnchorIndex(next.evalTreeScrollAnchor, beforeOrder);
+
         next.compressedTrees = cloneCompressedTrees((p.trees as CompressedTreeNode[]) ?? []);
         const afterOrder = collectTreeRowIdsPreorder(next.compressedTrees);
         const afterSet = new Set(afterOrder);
@@ -501,20 +557,21 @@ export function applyStepOpsToState(
             : null;
         const fallbackId = rawFallback && afterSet.has(rawFallback) ? rawFallback : null;
 
-        if (next.activeTreeRowId && !afterSet.has(next.activeTreeRowId)) {
-          next.activeTreeRowId = fallbackId;
-        }
-        if (next.evalTreeScrollAnchor && !afterSet.has(next.evalTreeScrollAnchor.rowId)) {
-          const remapped = fallbackId ?? (afterOrder.length > 0 ? afterOrder[afterOrder.length - 1] : null);
-          next.evalTreeScrollAnchor = remapped
-            ? { ...next.evalTreeScrollAnchor, rowId: remapped }
-            : null;
-        }
-        if (next.activeTreeRowId === null && addedRowIds.length > 0) {
-          next.evalTreeScrollAnchor = {
-            rowId: addedRowIds[addedRowIds.length - 1],
-            mode: 'reveal',
-          };
+        if (afterOrder.length === 0) {
+          next.activeTreeRowId = null;
+          next.evalTreeScrollAnchor = null;
+        } else {
+          if (next.activeTreeRowId && !afterSet.has(next.activeTreeRowId)) {
+            next.activeTreeRowId = fallbackId;
+          }
+          if (next.activeTreeRowId === null && addedRowIds.length > 0) {
+            const lastAddedId = addedRowIds[addedRowIds.length - 1];
+            next.evalTreeScrollAnchor = pushRevealScrollAnchor(
+              next.evalTreeScrollAnchor,
+              lastAddedId,
+              afterOrder.indexOf(lastAddedId),
+            );
+          }
         }
         break;
       }

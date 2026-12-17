@@ -11,6 +11,7 @@ import {
   createDefaultRenderConfig,
   createInitialStageState,
   defineScene,
+  detectEvalTreeFoldTransition,
   flattenCompressedTreeRows,
   formatCompressedTreeText,
   measureCompressedTreeCanvas,
@@ -1799,5 +1800,201 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(detailedDivTxt).toContain('[i: 1]');
     expect(detailedDivTxt).toContain('[i: 2]');
     expect(detailedDivTxt).toContain('[i: 3]');
+  });
+
+  it('does not scroll EvalTree upward on subtree merge (leaving blank space) and animates collapsing rows upward', async () => {
+    // 1. Real simulated wand: DIVIDE_3 -> TAU(ARROW, SPITTER) creates multi-row folds, followed by many drawn spells
+    const extraTail = Array.from({ length: 12 }, (_, i) => ({
+      id: i % 2 === 0 ? 'LIGHT_BULLET' : 'CHAINSAW',
+    }));
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 15,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 5000,
+        capacity: 17,
+        spells: [
+          { id: 'DIVIDE_3' },
+          { id: 'TAU' },
+          { id: 'ARROW' },
+          { id: 'SPITTER' },
+          ...extraTail,
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 300 },
+    );
+
+    const tl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, {
+        modules: ['evalTree'],
+        pacing: 'normal',
+        speed: 1,
+      });
+    });
+
+    const cfg = createDefaultRenderConfig({
+      width: 480,
+      height: 360,
+      modules: ['evalTree'],
+      locale: 'en',
+    });
+    const rowHeight = 26;
+    const evalLayout = computeModuleLayouts(480, 360, ['evalTree']).evalTree!;
+    const viewportH = evalLayout.height - 36; // ~262px (10 rows), showing both prefix & collapsing rows
+
+    // Find a multi-row subtree merge step where tree shrinks while scrolled down (> 0)
+    let mergeStepIdx = -1;
+    let mergePreScrollY = 0;
+    for (const s of tl.getSteps()) {
+      const sample = tl.evaluateStepFrame(s.stepIndex, 1);
+      const preRows = flattenCompressedTreeRows(sample.preState.compressedTrees);
+      const postRows = flattenCompressedTreeRows(sample.postState.compressedTrees);
+      const fold = detectEvalTreeFoldTransition(preRows, postRows);
+      if (fold && fold.removedCount >= 2) {
+        const preY = computeEvalTreeAnchorScrollY(
+          preRows,
+          sample.preState.evalTreeScrollAnchor,
+          viewportH,
+          rowHeight,
+        );
+        if (preY > 0) {
+          mergeStepIdx = s.stepIndex;
+          mergePreScrollY = preY;
+          break;
+        }
+      }
+    }
+    expect(mergeStepIdx).toBeGreaterThan(0);
+    expect(mergePreScrollY).toBeGreaterThan(0);
+
+    const mergeSample = tl.evaluateStepFrame(mergeStepIdx, 0.5);
+    const preRowsMerge = flattenCompressedTreeRows(mergeSample.preState.compressedTrees);
+    const postRowsMerge = flattenCompressedTreeRows(mergeSample.postState.compressedTrees);
+    const detectedFold = detectEvalTreeFoldTransition(preRowsMerge, postRowsMerge)!;
+    expect(detectedFold).not.toBeNull();
+    expect(detectedFold.removedCount).toBeGreaterThanOrEqual(2);
+    expect(detectedFold.targetRowId).not.toBeNull();
+
+    // Scroll stays strictly unchanged (no upward scroll), naturally leaving blank space below
+    const mergePostScrollY = computeEvalTreeAnchorScrollY(
+      postRowsMerge,
+      mergeSample.postState.evalTreeScrollAnchor,
+      viewportH,
+      rowHeight,
+    );
+    expect(mergePostScrollY).toBe(mergePreScrollY);
+
+    // Mid-collapse animation: collapsing rows slide upward and fade out while prefix stays locked at alpha 1
+    const mockEarly = createMockCanvasContext(480, 360);
+    renderFrame(mockEarly.ctx, tl.evaluateStepFrame(mergeStepIdx, 0.25), cfg);
+    const mockLate = createMockCanvasContext(480, 360);
+    renderFrame(mockLate.ctx, tl.evaluateStepFrame(mergeStepIdx, 0.75), cfg);
+
+    // Visible prefix rows inside EvalTree viewport remain anchored at identical Y and alpha = 1
+    const innerTop = evalLayout.y + 36;
+    const earlyPrefixTexts = mockEarly.fillTexts.filter(
+      (t) => t.y >= innerTop && t.globalAlpha === 1,
+    );
+    const latePrefixTexts = mockLate.fillTexts.filter(
+      (t) => t.y >= innerTop && t.globalAlpha === 1,
+    );
+    expect(earlyPrefixTexts.length).toBeGreaterThan(0);
+    expect(latePrefixTexts[0].text).toBe(earlyPrefixTexts[0].text);
+    expect(latePrefixTexts[0].y).toBe(earlyPrefixTexts[0].y);
+
+    // Collapsing Band 2 rows emit fading text (0 < alpha(0.75) < alpha(0.25) < 1) and move upward
+    const isBand2Fade = (t: { globalAlpha: number; y: number }) =>
+      t.y >= innerTop &&
+      t.globalAlpha > 0 &&
+      t.globalAlpha < 1 &&
+      Math.abs(t.globalAlpha - 0.5) > 0.05;
+    const earlyFading = mockEarly.fillTexts.filter(isBand2Fade);
+    const lateFading = mockLate.fillTexts.filter(isBand2Fade);
+    expect(earlyFading.length).toBeGreaterThan(0);
+    expect(lateFading.length).toBeGreaterThan(0);
+    expect(lateFading[0].globalAlpha).toBeLessThan(earlyFading[0].globalAlpha);
+    expect(lateFading[0].y).toBeLessThan(earlyFading[0].y);
+
+    // Following nodes that fit inside the opened blank space keep scrollY untouched, then later nodes overflow & scroll again
+    let sawSameScrollAdd = false;
+    let sawLaterScrollIncrease = false;
+    for (let idx = mergeStepIdx + 1; idx <= tl.totalSteps; idx++) {
+      const stSample = tl.evaluateStepFrame(idx, 1);
+      const preR = flattenCompressedTreeRows(stSample.preState.compressedTrees);
+      const postR = flattenCompressedTreeRows(stSample.postState.compressedTrees);
+      if (postR.length > preR.length) {
+        const yBefore = computeEvalTreeAnchorScrollY(
+          preR,
+          stSample.preState.evalTreeScrollAnchor,
+          viewportH,
+          rowHeight,
+        );
+        const yAfter = computeEvalTreeAnchorScrollY(
+          postR,
+          stSample.postState.evalTreeScrollAnchor,
+          viewportH,
+          rowHeight,
+        );
+        if (yBefore === mergePostScrollY && yAfter === mergePostScrollY) {
+          sawSameScrollAdd = true;
+        }
+        if (yAfter > mergePostScrollY) {
+          sawLaterScrollIncrease = true;
+          break;
+        }
+      }
+    }
+    expect(sawSameScrollAdd).toBe(true);
+    expect(sawLaterScrollIncrease).toBe(true);
+
+    // 2. Manual defineScene with ctx.anim.foldTreeSubtree and a suffix node below
+    const manualScene = defineScene(async (ctx) => {
+      ctx.stage.setVisibleModules(['evalTree']);
+      await ctx.anim.growTreeNode({ rowId: 'cast_1', parentRowId: null, actionId: 'CAST_ROOT', edgeType: 'root' });
+      await ctx.anim.growTreeNode({ rowId: 'n1', parentRowId: 'cast_1', actionId: 'LIGHT_BULLET', edgeType: 'draw' });
+      await ctx.anim.growTreeNode({ rowId: 'n2', parentRowId: 'cast_1', actionId: 'SPITTER', edgeType: 'draw' });
+      await ctx.anim.growTreeNode({ rowId: 'n3', parentRowId: 'cast_1', actionId: 'ARROW', edgeType: 'draw' });
+      await ctx.anim.growTreeNode({ rowId: 'n4', parentRowId: 'cast_1', actionId: 'CHAINSAW', edgeType: 'draw' });
+      await ctx.anim.growTreeNode({ rowId: 'n5', parentRowId: 'cast_1', actionId: 'CHAINSAW', edgeType: 'draw' });
+      await ctx.anim.growTreeNode({ rowId: 'n6', parentRowId: 'cast_1', actionId: 'SPARK', edgeType: 'draw' });
+      await ctx.anim.foldTreeSubtree({ targetRowId: 'n4', removedRowId: 'n5', repeatCount: 2 });
+    });
+    const manualTl = await buildSceneTimeline(manualScene, { pacing: 'normal' });
+    const foldStep = manualTl.getStepCompletedState(manualTl.totalSteps);
+    const beforeFoldSample = manualTl.evaluateStepFrame(manualTl.totalSteps, 0);
+    const manualPreRows = flattenCompressedTreeRows(beforeFoldSample.preState.compressedTrees);
+    const manualPostRows = flattenCompressedTreeRows(foldStep.compressedTrees);
+    const manualPreScroll = computeEvalTreeAnchorScrollY(
+      manualPreRows,
+      beforeFoldSample.preState.evalTreeScrollAnchor,
+      130,
+      rowHeight,
+    );
+    const manualPostScroll = computeEvalTreeAnchorScrollY(
+      manualPostRows,
+      foldStep.evalTreeScrollAnchor,
+      130,
+      rowHeight,
+    );
+    expect(manualPreScroll).toBeGreaterThan(0);
+    expect(manualPostScroll).toBe(manualPreScroll);
+
+    // Suffix row ('SPARK') smoothly slides upward during fold
+    const mockManualEarly = createMockCanvasContext(480, 230);
+    renderFrame(mockManualEarly.ctx, manualTl.evaluateStepFrame(manualTl.totalSteps, 0.2), {
+      ...cfg,
+      height: 230,
+    });
+    const mockManualLate = createMockCanvasContext(480, 230);
+    renderFrame(mockManualLate.ctx, manualTl.evaluateStepFrame(manualTl.totalSteps, 0.8), {
+      ...cfg,
+      height: 230,
+    });
+    const sparkEarly = mockManualEarly.fillTexts.find((t) => t.text === 'SPARK');
+    const sparkLate = mockManualLate.fillTexts.find((t) => t.text === 'SPARK');
+    expect(sparkEarly).toBeDefined();
+    expect(sparkLate).toBeDefined();
+    expect(sparkLate!.y).toBeLessThan(sparkEarly!.y);
   });
 });

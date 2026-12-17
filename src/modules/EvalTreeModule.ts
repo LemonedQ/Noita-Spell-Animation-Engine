@@ -72,9 +72,63 @@ export function flattenCompressedTreeRows(roots: CompressedTreeNode[]): FlatTree
   return rows;
 }
 
+export interface EvalTreeFoldTransition {
+  removedStart: number;
+  removedEnd: number;
+  removedCount: number;
+  targetRowId: string | null;
+}
+
+/**
+ * Detects a contiguous subtree fold from preRows into postRows and identifies the preceding
+ * sibling row whose repeatCount increased.
+ */
+export function detectEvalTreeFoldTransition(
+  preRows: FlatTreeRow[],
+  postRows: FlatTreeRow[],
+): EvalTreeFoldTransition | null {
+  if (preRows.length === 0 || postRows.length >= preRows.length) return null;
+
+  const postById = new Map<string, FlatTreeRow>();
+  for (const r of postRows) {
+    postById.set(r.rowId, r);
+  }
+
+  const removedIndices: number[] = [];
+  for (let i = 0; i < preRows.length; i++) {
+    if (!postById.has(preRows[i].rowId)) {
+      removedIndices.push(i);
+    }
+  }
+  if (removedIndices.length === 0) return null;
+
+  const removedStart = removedIndices[0];
+  const removedEnd = removedIndices[removedIndices.length - 1];
+  if (removedEnd - removedStart + 1 !== removedIndices.length) {
+    return null;
+  }
+
+  let targetRowId: string | null = null;
+  for (let i = removedStart - 1; i >= 0; i--) {
+    const preRow = preRows[i];
+    const postRow = postById.get(preRow.rowId);
+    if (postRow && postRow.node.repeatCount > preRow.node.repeatCount) {
+      targetRowId = preRow.rowId;
+      break;
+    }
+  }
+
+  return {
+    removedStart,
+    removedEnd,
+    removedCount: removedEnd - removedStart + 1,
+    targetRowId,
+  };
+}
+
 /**
  * Computes scrollY for either centering a manually focused node ('center')
- * or minimally revealing a newly added node at the bottom edge ('reveal').
+ * or minimally revealing a newly added node without shrinking upward on subtree folds ('reveal').
  */
 export function computeEvalTreeAnchorScrollY(
   rows: FlatTreeRow[],
@@ -83,24 +137,44 @@ export function computeEvalTreeAnchorScrollY(
   rowHeight: number,
 ): number {
   if (rows.length === 0 || !anchor) return 0;
-  const effectiveRows =
-    anchor.lockedRowCount !== undefined
-      ? Math.min(rows.length, anchor.lockedRowCount)
-      : rows.length;
-  const maxScroll = Math.max(0, effectiveRows * rowHeight - viewportHeight);
-  if (maxScroll === 0) return 0;
 
-  const idx = rows.findIndex((r) => r.rowId === anchor.rowId);
-  if (idx < 0) return 0;
+  const chain: EvalTreeScrollAnchor[] = [];
+  let cur: EvalTreeScrollAnchor | null | undefined = anchor;
+  while (cur) {
+    chain.push(cur);
+    cur = cur.prev;
+  }
+  chain.reverse();
 
-  if (anchor.mode === 'center') {
-    const rowCenterY = idx * rowHeight + rowHeight / 2;
-    const targetScroll = rowCenterY - viewportHeight / 2;
-    return Math.max(0, Math.min(targetScroll, maxScroll));
+  let scrollY = 0;
+  for (const a of chain) {
+    const idx =
+      a.rowIndex !== undefined ? a.rowIndex : rows.findIndex((r) => r.rowId === a.rowId);
+    if (idx < 0) continue;
+
+    if (a.mode === 'center') {
+      const effectiveRows = a.lockedRowCount ?? rows.length;
+      const maxScroll = Math.max(0, effectiveRows * rowHeight - viewportHeight);
+      if (maxScroll === 0) {
+        scrollY = 0;
+      } else {
+        const rowCenterY = idx * rowHeight + rowHeight / 2;
+        const targetScroll = rowCenterY - viewportHeight / 2;
+        scrollY = Math.max(0, Math.min(targetScroll, maxScroll));
+      }
+      continue;
+    }
+
+    const rowTop = idx * rowHeight;
+    const rowBottom = (idx + 1) * rowHeight;
+    if (rowBottom > scrollY + viewportHeight) {
+      scrollY = Math.max(0, rowBottom - viewportHeight);
+    } else if (rowTop < scrollY) {
+      scrollY = Math.max(0, rowTop);
+    }
   }
 
-  const revealScroll = (idx + 1) * rowHeight - viewportHeight;
-  return Math.max(0, Math.min(revealScroll, maxScroll));
+  return scrollY;
 }
 
 /**
@@ -191,17 +265,27 @@ function drawTreeRowsList(
   translations?: TranslationStore,
   transparentBackdrop = false,
   detailed = false,
+  rowOptions?: {
+    rowIndexOffset?: number;
+    yOffset?: number;
+    clipMinY?: number;
+    clipMaxY?: number;
+  },
 ): void {
   const theme = resolveTheme(config);
   const indentW = 20;
   // Strict integer multiple of Noita's 16x16 spell icon
   const iconScale = rowHeight >= 38 ? 2 : 1;
   const iconSize = 16 * iconScale;
+  const rowIndexOffset = rowOptions?.rowIndexOffset ?? 0;
+  const yOffset = rowOptions?.yOffset ?? 0;
+  const clipMinY = rowOptions?.clipMinY ?? startY;
+  const clipMaxY = rowOptions?.clipMaxY ?? startY + visibleH;
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
-    const y = startY + i * rowHeight - scrollY;
-    if (y + rowHeight < startY || y > startY + visibleH) continue;
+    const y = startY + (rowIndexOffset + i) * rowHeight - scrollY + yOffset;
+    if (y + rowHeight < clipMinY || y > clipMaxY) continue;
 
     const isActive = row.rowId === activeRowId;
 
@@ -384,13 +468,117 @@ export function renderEvalTreeModule(
 
   const activeRows = postRows.length > 0 ? postRows : preRows;
   const activeRowId = sample.postState.activeTreeRowId;
+  const fold =
+    !sample.completed && sample.progress < 1
+      ? detectEvalTreeFoldTransition(preRows, postRows)
+      : null;
 
   ctx.save();
   ctx.beginPath();
   ctx.rect(inner.x, inner.y, inner.width, inner.height);
   ctx.clip();
 
-  if (activeRows.length > 0) {
+  if (fold !== null) {
+    const foldT = applyEasing(sample.progress, 'easeInOutCubic');
+    const collapseH = fold.removedCount * rowHeight;
+    const anchorY = inner.y + fold.removedStart * rowHeight - renderScrollY;
+    const remainingH = collapseH * (1 - foldT);
+
+    // Band 1: Prefix rows before the folded subtree (update target repeatCount at midpoint)
+    const prefixRows = preRows.slice(0, fold.removedStart);
+    if (fold.targetRowId && foldT >= 0.5) {
+      const updatedTarget = postRows.find((r) => r.rowId === fold.targetRowId);
+      if (updatedTarget) {
+        const targetIdx = prefixRows.findIndex((r) => r.rowId === fold.targetRowId);
+        if (targetIdx >= 0) {
+          prefixRows[targetIdx] = { ...prefixRows[targetIdx], node: updatedTarget.node };
+        }
+      }
+    }
+    if (prefixRows.length > 0) {
+      drawTreeRowsList(
+        ctx,
+        prefixRows,
+        inner.x,
+        inner.y,
+        inner.width,
+        rowHeight,
+        renderScrollY,
+        inner.height,
+        activeRowId,
+        config,
+        sprites,
+        catalogMap,
+        translations,
+        false,
+        false,
+        { rowIndexOffset: 0, yOffset: 0 },
+      );
+    }
+
+    // Band 2: Collapsing duplicate rows tucking upward and fading inside shrinking clip rect
+    if (remainingH > 0.5) {
+      const clipTop = Math.max(inner.y, anchorY);
+      const clipBottom = Math.min(inner.y + inner.height, anchorY + remainingH);
+      if (clipBottom > clipTop) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(inner.x, clipTop, inner.width, clipBottom - clipTop);
+        ctx.clip();
+        ctx.globalAlpha = Math.max(0, 1 - foldT);
+        drawTreeRowsList(
+          ctx,
+          preRows.slice(fold.removedStart, fold.removedEnd + 1),
+          inner.x,
+          inner.y,
+          inner.width,
+          rowHeight,
+          renderScrollY,
+          inner.height,
+          activeRowId,
+          config,
+          sprites,
+          catalogMap,
+          translations,
+          false,
+          false,
+          {
+            rowIndexOffset: fold.removedStart,
+            yOffset: -collapseH * foldT,
+            clipMinY: clipTop,
+            clipMaxY: clipBottom,
+          },
+        );
+        ctx.restore();
+      }
+    }
+
+    // Band 3: Any suffix rows below the folded slice smoothly close the vertical gap
+    const suffixRows = postRows.slice(fold.removedStart);
+    if (suffixRows.length > 0) {
+      drawTreeRowsList(
+        ctx,
+        suffixRows,
+        inner.x,
+        inner.y,
+        inner.width,
+        rowHeight,
+        renderScrollY,
+        inner.height,
+        activeRowId,
+        config,
+        sprites,
+        catalogMap,
+        translations,
+        false,
+        false,
+        {
+          rowIndexOffset: fold.removedStart,
+          yOffset: collapseH * (1 - foldT),
+        },
+      );
+    }
+  } else if (activeRows.length > 0) {
     drawTreeRowsList(
       ctx,
       activeRows,
