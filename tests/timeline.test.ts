@@ -585,7 +585,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(bulletEnd).toBeDefined();
     expect(burstEnd).toBeDefined();
 
-    // No blue-to-orange color morphing on BURST_2 action_start; both bright & dim orange fade in cleanly
+    // No blue-to-orange color morphing on BURST_2 action_start; bright orange fades in while dim orange waits for completion
     const mockBurstEnter = createMockCanvasContext();
     renderFrame(mockBurstEnter.ctx, timeline.evaluateStepFrame(burstStart!.stepIndex, 0.5), cfg);
     const cardMorphStrokes = mockBurstEnter.strokes.filter(
@@ -601,6 +601,9 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
         (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha > 0 && st.globalAlpha < 1,
       ),
     ).toBe(true);
+    expect(
+      mockBurstEnter.strokes.filter((st) => st.strokeStyle === '#f97316' && st.lineWidth === 2),
+    ).toHaveLength(0);
 
     // Layer Z-order when BURST_2 draws MANA_REDUCE: dim orange (lw 2) -> bright orange (lw 2.5) -> blue (#38bdf8)
     const mockOverlap = createMockCanvasContext();
@@ -623,6 +626,7 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(outerOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(1);
 
     // While pushing MANA_REDUCE onto non-empty stack: bright orange stays alpha=1.0 and glides rightward from BURST_2 to MANA_REDUCE
+    // Dim orange stays ONLY on BURST_2 mid-step (never prematurely appears on newly pushed top MANA_REDUCE)
     const mockGlideMid = createMockCanvasContext();
     renderFrame(mockGlideMid.ctx, timeline.evaluateStepFrame(manaStart!.stepIndex, 0.5), cfg);
     const glideBright = mockGlideMid.strokes.find(
@@ -630,6 +634,11 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     );
     expect(glideBright).toBeDefined();
     expect(glideBright!.x!).toBeGreaterThan(burstBoxX);
+    const midDims = mockGlideMid.strokes.filter(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2,
+    );
+    expect(midDims).toHaveLength(1);
+    expect(midDims[0].x).toBe(burstBoxX);
 
     const mockManaDone = createMockCanvasContext();
     renderFrame(mockManaDone.ctx, timeline.evaluateStepFrame(manaStart!.stepIndex, 1), cfg);
@@ -637,6 +646,11 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
     )!.x!;
     expect(manaBoxX).toBeGreaterThan(glideBright!.x!);
+    expect(
+      mockManaDone.strokes.filter(
+        (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2 && Math.abs(st.globalAlpha - 0.28) < 0.01,
+      ),
+    ).toHaveLength(2);
 
     // Inner LIGHT_BULLET active while BURST_2 and MANA_REDUCE still open -> 1 bright (1.0) + 3 dim (0.28)
     const sBulletStart = timeline.getStepCompletedState(bulletStart!.stepIndex);
@@ -650,6 +664,14 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const nestedOrange = mockNested.strokes.filter((st) => st.strokeStyle === '#f97316');
     expect(nestedOrange.filter((st) => st.globalAlpha === 1 && st.lineWidth === 2.5)).toHaveLength(1);
     expect(nestedOrange.filter((st) => Math.abs(st.globalAlpha - 0.28) < 0.01 && st.lineWidth === 2)).toHaveLength(3);
+
+    // While popping LIGHT_BULLET back to MANA_REDUCE: MANA_REDUCE keeps full 0.28 dim orange, BURST_2 keeps 0.28, LIGHT_BULLET fades out
+    const mockPopMid = createMockCanvasContext();
+    renderFrame(mockPopMid.ctx, timeline.evaluateStepFrame(bulletEnd!.stepIndex, 0.5), cfg);
+    const popDims = mockPopMid.strokes.filter((st) => st.strokeStyle === '#f97316' && st.lineWidth === 2);
+    expect(popDims.some((st) => st.x === manaBoxX && Math.abs(st.globalAlpha - 0.28) < 0.01)).toBe(true);
+    expect(popDims.some((st) => st.x === burstBoxX && Math.abs(st.globalAlpha - 0.28) < 0.01)).toBe(true);
+    expect(popDims.some((st) => st.globalAlpha > 0 && st.globalAlpha < 0.28)).toBe(true);
 
     // After LIGHT_BULLET ends, bright orange returns to MANA_REDUCE at alpha=1.0
     const sBulletEnd = timeline.getStepCompletedState(bulletEnd!.stepIndex);
@@ -698,6 +720,107 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
         (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2 && Math.abs(st.globalAlpha - 0.28) < 0.01,
       ),
     ).toBe(true);
+  });
+
+  it('tracks flying top-layer cards with dim orange, bright orange cursor, and blue draw frame when a stacked spell draws itself', async () => {
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 1000,
+        spells: [{ id: 'DIVIDE_10' }, { id: 'PINGPONG_PATH' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxSteps: 200, maxCasts: 1 },
+    );
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, { modules: ['deckFlow'], pacing: 'normal', speed: 1 });
+    });
+
+    const selfDrawStep = timeline.getSteps().find((s) => {
+      const ev = s.sourceEvent;
+      if (
+        ev?.type !== 'card_move' ||
+        ev.info.actionId !== 'PINGPONG_PATH' ||
+        ev.info.source !== 'deck' ||
+        ev.info.dest !== 'hand'
+      ) {
+        return false;
+      }
+      const preStack = timeline.evaluateStepFrame(s.stepIndex, 0).preState.activeActionStack;
+      if (preStack.length === 0) return false;
+      const top = preStack[preStack.length - 1];
+      return top.actionId === 'PINGPONG_PATH' && top.instanceId === ev.info.instanceId;
+    });
+    expect(selfDrawStep).toBeDefined();
+
+    const cfg = createDefaultRenderConfig({ modules: ['deckFlow'], locale: 'en' });
+
+    const mockStart = createMockCanvasContext();
+    renderFrame(mockStart.ctx, timeline.evaluateStepFrame(selfDrawStep!.stepIndex, 0), cfg);
+    const startBright = mockStart.strokes.find(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
+    );
+    expect(startBright).toBeDefined();
+
+    const mockEnd = createMockCanvasContext();
+    renderFrame(mockEnd.ctx, timeline.evaluateStepFrame(selfDrawStep!.stepIndex, 1), cfg);
+    const endBright = mockEnd.strokes.find(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
+    );
+    expect(endBright).toBeDefined();
+    expect(endBright!.x!).not.toBe(startBright!.x!);
+
+    const minX = Math.min(startBright!.x!, endBright!.x!);
+    const maxX = Math.max(startBright!.x!, endBright!.x!);
+
+    for (const progress of [0.1, 0.5] as const) {
+      const mockMid = createMockCanvasContext();
+      renderFrame(mockMid.ctx, timeline.evaluateStepFrame(selfDrawStep!.stepIndex, progress), cfg);
+      const blueIdx = mockMid.strokes.findIndex(
+        (st) => st.strokeStyle === '#38bdf8' && st.lineWidth === 2.5,
+      );
+      const brightIdx = mockMid.strokes.findIndex(
+        (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5 && st.globalAlpha === 1,
+      );
+      // Pick the dim-orange frame belonging to PINGPONG_PATH (multiple stack frames exist, e.g., DIVIDE_10)
+      const pingpongId = selfDrawStep!.sourceEvent!.info.instanceId;
+      const topId = timeline.evaluateStepFrame(selfDrawStep!.stepIndex, 0).preState.activeActionStack.at(-1)!.instanceId;
+      expect(topId).toBe(pingpongId);
+      const dimMatches = mockMid.strokes
+        .map((st, idx) => ({ st, idx }))
+        .filter(
+          ({ st }) =>
+            st.strokeStyle === '#f97316' &&
+            st.lineWidth === 2 &&
+            Math.abs(st.globalAlpha - 0.28) < 0.01 &&
+            st.x === mockMid.strokes[brightIdx]?.x &&
+            st.y === mockMid.strokes[brightIdx]?.y,
+        );
+
+      expect(blueIdx).toBeGreaterThanOrEqual(0);
+      expect(brightIdx).toBeGreaterThanOrEqual(0);
+      expect(dimMatches).toHaveLength(1);
+
+      const blueStroke = mockMid.strokes[blueIdx];
+      const brightStroke = mockMid.strokes[brightIdx];
+      const dimMatch = dimMatches[0];
+
+      expect(brightStroke.x).toBe(blueStroke.x);
+      expect(brightStroke.y).toBe(blueStroke.y);
+      expect(dimMatch.st.x).toBe(blueStroke.x);
+      expect(dimMatch.st.y).toBe(blueStroke.y);
+
+      // Strictly in mid-flight between deck and hand, lifted upward along Bezier arc
+      expect(blueStroke.x!).toBeGreaterThan(minX);
+      expect(blueStroke.x!).toBeLessThan(maxX);
+      expect(blueStroke.y!).toBeLessThan(startBright!.y!);
+
+      // Strict layer ordering: dim orange < bright orange < blue
+      expect(dimMatch.idx).toBeLessThan(brightIdx);
+      expect(brightIdx).toBeLessThan(blueIdx);
+    }
   });
 
   it('resolves projectile XML sprites with nolla/confusion fallbacks and renders live tree + collapsed summary with ellipsis', async () => {

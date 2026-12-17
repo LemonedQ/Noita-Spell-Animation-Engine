@@ -261,6 +261,14 @@ interface FlyingCardAnim {
   rejectReason: 'mana' | 'uses' | null;
 }
 
+interface ResolvedTopLayerFlight {
+  item: FlyingCardAnim;
+  localP: number;
+  drawX: number;
+  drawY: number;
+  flashUsesRed: number;
+}
+
 function computeFlightStepPosition(
   item: FlyingCardAnim,
   localP: number,
@@ -298,14 +306,19 @@ function renderDeckHighlightLayers(
   sample: StepFrameSample,
   config: RenderConfig,
   liveCardPos: Map<number, LiveCardRenderPos>,
-  topLayerFlights: FlyingCardAnim[],
+  activeTopFlights: ResolvedTopLayerFlight[],
   sprites?: SpriteLoader,
   overlays?: Array<() => void>,
 ): void {
   const t = sample.completed ? 1 : applyEasing(sample.progress, sample.easing);
+  const isStepComplete = sample.completed || sample.progress >= 1;
   const preStack = sample.preState.activeActionStack;
   const postStack = sample.postState.activeActionStack;
   const fallbackState = sample.completed ? sample.postState : sample.preState;
+  const preTopId =
+    preStack.length > 0 ? preStack[preStack.length - 1].instanceId : undefined;
+  const postTopId =
+    postStack.length > 0 ? postStack[postStack.length - 1].instanceId : undefined;
 
   ctx.save();
   ctx.beginPath();
@@ -326,8 +339,14 @@ function renderDeckHighlightLayers(
   for (const id of allStackIds) {
     const inPre = preStackIds.has(id);
     const inPost = postStackIds.has(id);
-    const baseAlpha =
-      inPre && inPost ? 0.28 : !inPre && inPost ? 0.28 * t : 0.28 * (1 - t);
+    let baseAlpha: number;
+    if (inPre && inPost) {
+      baseAlpha = 0.28;
+    } else if (!inPre && inPost) {
+      baseAlpha = id === postTopId && !isStepComplete ? 0 : 0.28 * t;
+    } else {
+      baseAlpha = 0.28 * (1 - t);
+    }
     if (baseAlpha <= 0.005) continue;
     const pos = liveCardPos.get(id) ?? findCardZonePos(fallbackState, zones, cardSize, id);
     if (!pos) continue;
@@ -340,12 +359,7 @@ function renderDeckHighlightLayers(
   }
 
   // Layer 2 (Middle): Persistent bright-orange cursor (#f97316, alpha 1.0) gliding to stack top
-  const preTopId =
-    preStack.length > 0 ? preStack[preStack.length - 1].instanceId : undefined;
-  const postTopId =
-    postStack.length > 0 ? postStack[postStack.length - 1].instanceId : undefined;
-
-  if (sample.completed || sample.progress >= 1) {
+  if (isStepComplete) {
     if (postTopId !== undefined) {
       const pos =
         liveCardPos.get(postTopId) ?? findCardZonePos(sample.postState, zones, cardSize, postTopId);
@@ -421,15 +435,8 @@ function renderDeckHighlightLayers(
   ctx.restore();
 
   // Layer 3 (Top): Drawn / Always-Cast / Rejected flying cards + blue/teal/red frame on top of all
-  if (!sample.completed && sample.progress < 1) {
-    for (const item of topLayerFlights) {
-      if (sample.progress < item.startP || sample.progress >= item.endP) continue;
-      const localP = Math.max(
-        0,
-        Math.min(1, (sample.progress - item.startP) / Math.max(1e-4, item.endP - item.startP)),
-      );
-      const { drawX, drawY, flashUsesRed } = computeFlightStepPosition(item, localP, sample.easing);
-
+  if (!isStepComplete) {
+    for (const { item, localP, drawX, drawY, flashUsesRed } of activeTopFlights) {
       drawSpellCard(ctx, item.card, drawX, drawY, cardSize, sprites, config, {
         flashUsesRed,
       });
@@ -862,8 +869,8 @@ export function renderDeckFlowModule(
       const baseFlights = flyingCards.filter((f) => !f.isTopLayer);
       const topLayerFlights = flyingCards.filter((f) => f.isTopLayer);
 
-      // 2. Non-top-layer cards already landed in destination slots
-      for (const item of baseFlights) {
+      // 2. Cards already landed in destination slots
+      for (const item of flyingCards) {
         if (sample.progress < item.endP) continue;
         if (item.toPos.y + cardSize > item.dstRect.y + item.dstRect.height + 4) continue;
         liveCardPos.set(item.card.instanceId, { x: item.toPos.x, y: item.toPos.y, alpha: 1 });
@@ -871,11 +878,20 @@ export function renderDeckFlowModule(
       }
 
       // 3. Active upward float and fade-out for Always Cast copies & 0-use depleted cards
+      const maxRisePx = Math.max(24, Math.round(cardSize * 0.7));
       for (const item of destroyingCards) {
-        if (sample.progress < item.startP || sample.progress >= item.endP) continue;
+        if (sample.progress < item.startP) continue;
+        if (sample.progress >= item.endP) {
+          liveCardPos.set(item.card.instanceId, {
+            x: item.startPos.x,
+            y: item.startPos.y - maxRisePx,
+            alpha: 0,
+          });
+          continue;
+        }
         const localP = Math.max(0, Math.min(1, (sample.progress - item.startP) / Math.max(1e-4, item.endP - item.startP)));
         const localT = applyEasing(localP, sample.easing);
-        const risePx = Math.round(localT * Math.max(24, Math.round(cardSize * 0.7)));
+        const risePx = Math.round(localT * maxRisePx);
         const fadeAlpha = Math.max(0, 1 - localT);
         liveCardPos.set(item.card.instanceId, {
           x: item.startPos.x,
@@ -905,6 +921,19 @@ export function renderDeckFlowModule(
         });
       }
 
+      // 4b. Pre-compute live positions for active top-layer flights before rendering highlight layers
+      const activeTopFlights: ResolvedTopLayerFlight[] = [];
+      for (const item of topLayerFlights) {
+        if (sample.progress < item.startP || sample.progress >= item.endP) continue;
+        const localP = Math.max(
+          0,
+          Math.min(1, (sample.progress - item.startP) / Math.max(1e-4, item.endP - item.startP)),
+        );
+        const { drawX, drawY, flashUsesRed } = computeFlightStepPosition(item, localP, sample.easing);
+        liveCardPos.set(item.card.instanceId, { x: drawX, y: drawY, alpha: 1 });
+        activeTopFlights.push({ item, localP, drawX, drawY, flashUsesRed });
+      }
+
       // 5. Render strict Z-ordered highlights: Dim Orange -> Bright Orange Cursor -> Top-layer Cards + Blue/Teal/Red
       renderDeckHighlightLayers(
         ctx,
@@ -914,7 +943,7 @@ export function renderDeckFlowModule(
         sample,
         config,
         liveCardPos,
-        topLayerFlights,
+        activeTopFlights,
         sprites,
         overlays,
       );
