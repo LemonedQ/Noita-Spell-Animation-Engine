@@ -268,6 +268,10 @@ export interface GrowTreeNodeParams {
   castNumber?: number;
   edgeType?: EdgeType;
   timerFrames?: number;
+  recursionLevel?: number;
+  recursionLimited?: boolean;
+  iteration?: number;
+  iterationLimited?: boolean;
   duration?: number;
   highlightColor?: string;
 }
@@ -289,7 +293,7 @@ export interface SceneAnimApi {
   foldTreeSubtree(params: { targetRowId: string; removedRowId: string; repeatCount: number; duration?: number }): Promise<void>;
   activateTreeNode(params: { rowId: string | null; duration?: number }): Promise<void>;
   focusTreeNode(params: { target: TreeNodeTarget; duration?: number }): Promise<void>;
-  markRecursionLimit(params: { rowId: string; duration?: number }): Promise<void>;
+  markRecursionLimit(params: { rowId: string; recursionLevel?: number; duration?: number }): Promise<void>;
 
   updateCastState(params: { snapshot: CastStateSnapshot; deltas?: CastStateDelta[]; duration?: number }): Promise<void>;
   setMana(params: { mana: number; manaMax?: number; duration?: number }): Promise<void>;

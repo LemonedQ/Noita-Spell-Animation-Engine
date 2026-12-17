@@ -10,6 +10,10 @@ export function opGrowTreeNode(params: GrowTreeNodeParams): StepAnimationOp {
       castNumber: params.castNumber ?? 1,
       edgeType: params.edgeType ?? 'draw',
       timerFrames: params.timerFrames,
+      recursionLevel: params.recursionLevel,
+      recursionLimited: params.recursionLimited,
+      iteration: params.iteration,
+      iterationLimited: params.iterationLimited,
     },
     easing: 'easeOutBack',
     highlightColor: params.highlightColor,
@@ -54,10 +58,10 @@ export function opFocusTreeNode(target: TreeNodeTarget): StepAnimationOp {
   };
 }
 
-export function opMarkRecursionLimit(rowId: string): StepAnimationOp {
+export function opMarkRecursionLimit(rowId: string, recursionLevel?: number): StepAnimationOp {
   return {
     type: 'mark_recursion_limit',
-    payload: { rowId },
+    payload: { rowId, recursionLevel },
     easing: 'easeOutQuad',
     highlightColor: '#f56565',
   };

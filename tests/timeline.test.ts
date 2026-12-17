@@ -33,14 +33,16 @@ import {
 function createMockCanvasContext(width = 1280, height = 720): {
   ctx: MaeCanvasContext;
   calls: string[];
-  fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; x?: number; y?: number; w?: number; h?: number }>;
-  fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string }>;
+  fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }>;
+  fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string; globalAlpha: number }>;
   strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }>;
+  drawImages: Array<{ globalAlpha: number; dx: number; dy: number }>;
 } {
   const calls: string[] = [];
-  const fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; x?: number; y?: number; w?: number; h?: number }> = [];
-  const fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string }> = [];
+  const fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }> = [];
+  const fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string; globalAlpha: number }> = [];
   const strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }> = [];
+  const drawImages: Array<{ globalAlpha: number; dx: number; dy: number }> = [];
   let lastRect: { x: number; y: number; w: number; h: number } | undefined;
   const stateStack: Array<{
     fillStyle: string;
@@ -96,7 +98,7 @@ function createMockCanvasContext(width = 1280, height = 720): {
     clip: () => {},
     fill: () => {
       calls.push('fill');
-      fills.push({ kind: 'fill', fillStyle: String(ctx.fillStyle), ...lastRect });
+      fills.push({ kind: 'fill', fillStyle: String(ctx.fillStyle), globalAlpha: ctx.globalAlpha, ...lastRect });
     },
     stroke: () => {
       calls.push('stroke');
@@ -110,17 +112,20 @@ function createMockCanvasContext(width = 1280, height = 720): {
     clearRect: () => calls.push('clearRect'),
     fillRect: (x: number, y: number, w: number, h: number) => {
       calls.push('fillRect');
-      fills.push({ kind: 'fillRect', fillStyle: String(ctx.fillStyle), x, y, w, h });
+      fills.push({ kind: 'fillRect', fillStyle: String(ctx.fillStyle), globalAlpha: ctx.globalAlpha, x, y, w, h });
     },
     strokeRect: () => calls.push('strokeRect'),
     fillText: (text: string, x: number, y: number) => {
       calls.push(`text:${text}`);
-      fillTexts.push({ text, x, y, fillStyle: String(ctx.fillStyle) });
+      fillTexts.push({ text, x, y, fillStyle: String(ctx.fillStyle), globalAlpha: ctx.globalAlpha });
     },
     measureText: (text: string) => ({ width: text.length * 7 }),
-    drawImage: () => calls.push('drawImage'),
+    drawImage: (_img, dx, dy) => {
+      calls.push('drawImage');
+      drawImages.push({ globalAlpha: ctx.globalAlpha, dx, dy });
+    },
   };
-  return { ctx, calls, fills, fillTexts, strokes };
+  return { ctx, calls, fills, fillTexts, strokes, drawImages };
 }
 
 describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
@@ -1543,13 +1548,16 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
         actionId: 'POLLEN',
         edgeType: 'copy',
       });
-      await ctx.anim.focusTreeNode({ target: 'TAU/CPY:POLLEN' });
+      await ctx.anim.focusTreeNode({ target: 'TAU/ACT:POLLEN' });
       await ctx.anim.focusTreeNode({ target: null });
     });
     const impTl = await buildSceneTimeline(scene, { pacing: 'normal' });
     expect(impTl.getStepCompletedState(3).activeTreeRowId).toBeNull();
     expect(impTl.getStepCompletedState(4).activeTreeRowId).toBe('n2');
     expect(impTl.getStepCompletedState(5).activeTreeRowId).toBeNull();
+    expect(
+      resolveTreeNodeTarget(impTl.getStepCompletedState(3).compressedTrees, 'TAU/CPY:POLLEN'),
+    ).toBe('n2');
   });
 
   it('compiles and renders DRAW_EAT self-discard inside multicast with exact StageState parity', async () => {
@@ -1595,5 +1603,148 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const cfg = createDefaultRenderConfig({ modules: ['deckFlow', 'evalTree', 'evalStack'], locale: 'en' });
     renderFrame(mockMid.ctx, timeline.evaluateStepFrame(selfDiscardStep!.stepIndex, 0.5), cfg);
     expect(mockMid.calls.length).toBeGreaterThan(0);
+  });
+
+  it('renders ACT edge badge, r: N / i: M depth badges (limit-only vs focus-revealed), and 50% recursion-limit row dimming', async () => {
+    const recTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 5000,
+        capacity: 4,
+        spells: [{ id: 'TAU' }, { id: 'GAMMA' }, { id: 'LIGHT_BULLET' }, { id: 'OMEGA' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+
+    const divTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 5000,
+        capacity: 4,
+        spells: [{ id: 'DIVIDE_10' }, { id: 'DIVIDE_10' }, { id: 'DIVIDE_10' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 1000 },
+    );
+
+    const cfgEn = createDefaultRenderConfig({ width: 800, height: 600, modules: ['evalTree'], locale: 'en' });
+    const mockSprites = {
+      load: async () => ({ width: 16, height: 16 }),
+      getSync: () => ({ width: 16, height: 16 }),
+    };
+
+    // 1. Compressed text format uses [ACT], [r: 3], [i: 3] and never [REC LIMIT]
+    const recText = formatCompressedTreeText(recTrace.compressedTrees, { locale: 'en' });
+    expect(recText).toContain('[ACT]');
+    expect(recText).toContain('[r: 3]');
+    expect(recText).not.toContain('CPY');
+    expect(recText).not.toContain('REC LIMIT');
+
+    const divText = formatCompressedTreeText(divTrace.compressedTrees, { locale: 'en' });
+    expect(divText).toContain('[i: 3]');
+
+    // 2. Default unfocused full-tree render: ACT shown (no CPY), r: 0/1/2 hidden, red r: 3 shown & dimmed 50% from icon onward
+    const recMetrics = measureCompressedTreeCanvas(recTrace.compressedTrees);
+    const mockRecDefault = createMockCanvasContext(recMetrics.width, recMetrics.height);
+    renderFullCompressedTree(mockRecDefault.ctx, recTrace.compressedTrees, {
+      locale: 'en',
+      sprites: mockSprites,
+    });
+    expect(mockRecDefault.fillTexts.some((t) => t.text === 'ACT')).toBe(true);
+    expect(mockRecDefault.fillTexts.some((t) => t.text === 'CPY')).toBe(false);
+    expect(mockRecDefault.fillTexts.some((t) => t.text === '[REC LIMIT]')).toBe(false);
+    expect(mockRecDefault.fillTexts.some((t) => t.text === 'r: 0')).toBe(false);
+    expect(mockRecDefault.fillTexts.some((t) => t.text === 'r: 1')).toBe(false);
+    expect(mockRecDefault.fillTexts.some((t) => t.text === 'r: 2')).toBe(false);
+
+    const recLimitBadge = mockRecDefault.fillTexts.find((t) => t.text === 'r: 3');
+    expect(recLimitBadge).toBeDefined();
+    expect(recLimitBadge!.fillStyle).toBe('#f87171');
+    expect(recLimitBadge!.globalAlpha).toBe(0.5);
+
+    // On the dimmed row, icon + spell name are 0.5 alpha while edge badge ACT stays full 1.0 alpha
+    const sameRowTexts = mockRecDefault.fillTexts.filter((t) => Math.abs(t.y - recLimitBadge!.y) <= 1);
+    const actOnSameRow = sameRowTexts.find((t) => t.text === 'ACT');
+    const nameOnSameRow = sameRowTexts.find(
+      (t) => (t.text === 'TAU' || t.text === 'Tau') && t.fillStyle === '#ffffff',
+    );
+    expect(actOnSameRow?.globalAlpha).toBe(1);
+    expect(nameOnSameRow).toBeDefined();
+    expect(nameOnSameRow?.globalAlpha).toBe(0.5);
+    expect(recLimitBadge!.x).toBeGreaterThan(nameOnSameRow!.x);
+    expect(
+      mockRecDefault.drawImages.some((d) => Math.abs(d.dy - (recLimitBadge!.y - 8)) <= 4 && d.globalAlpha === 0.5),
+    ).toBe(true);
+
+    // 3. Focusing non-exceeded recursive node (OMEGA at r: 2) shows green r: 2 at full alpha 1
+    const omegaRowId = resolveTreeNodeTarget(recTrace.compressedTrees, '**/OMEGA')!;
+    const mockRecFocused = createMockCanvasContext(recMetrics.width, recMetrics.height);
+    renderFullCompressedTree(mockRecFocused.ctx, recTrace.compressedTrees, {
+      locale: 'en',
+      activeRowId: omegaRowId,
+      sprites: mockSprites,
+    });
+    const r2Badge = mockRecFocused.fillTexts.find((t) => t.text === 'r: 2');
+    expect(r2Badge).toBeDefined();
+    expect(r2Badge!.fillStyle).toBe('#4ade80');
+    expect(r2Badge!.globalAlpha).toBe(1);
+
+    // Focusing non-recursive, non-divide spell shows neither r: N nor i: M
+    const sparkRowId = resolveTreeNodeTarget(recTrace.compressedTrees, '**/OMEGA/LIGHT_BULLET')!;
+    const mockSparkFocused = createMockCanvasContext(recMetrics.width, recMetrics.height);
+    renderFullCompressedTree(mockSparkFocused.ctx, recTrace.compressedTrees, {
+      locale: 'en',
+      activeRowId: sparkRowId,
+    });
+    expect(mockSparkFocused.fillTexts.some((t) => t.text.startsWith('r: ') && t.text !== 'r: 3')).toBe(false);
+    expect(mockSparkFocused.fillTexts.some((t) => t.text.startsWith('i: '))).toBe(false);
+
+    // 4. Divide By default vs focused: i: 1 & i: 2 hidden by default; red i: 3 shown between name & × 10 with NO dimming
+    const divMetrics = measureCompressedTreeCanvas(divTrace.compressedTrees);
+    const mockDivDefault = createMockCanvasContext(divMetrics.width, divMetrics.height);
+    renderFullCompressedTree(mockDivDefault.ctx, divTrace.compressedTrees, {
+      locale: 'en',
+      sprites: mockSprites,
+    });
+    expect(mockDivDefault.fillTexts.some((t) => t.text === 'i: 1')).toBe(false);
+    expect(mockDivDefault.fillTexts.some((t) => t.text === 'i: 2')).toBe(false);
+    const i3Badge = mockDivDefault.fillTexts.find((t) => t.text === 'i: 3');
+    expect(i3Badge).toBeDefined();
+    expect(i3Badge!.fillStyle).toBe('#f87171');
+    expect(i3Badge!.globalAlpha).toBe(1);
+    const x10OnDiv3 = mockDivDefault.fillTexts.find(
+      (t) => t.text === '× 10' && Math.abs(t.y - i3Badge!.y) <= 1,
+    );
+    const nameOnDiv3 = mockDivDefault.fillTexts.find(
+      (t) => t.text.toLowerCase().includes('divide') && Math.abs(t.y - i3Badge!.y) <= 1,
+    );
+    expect(nameOnDiv3).toBeDefined();
+    expect(x10OnDiv3).toBeDefined();
+    expect(i3Badge!.x).toBeGreaterThan(nameOnDiv3!.x);
+    expect(x10OnDiv3!.x).toBeGreaterThan(i3Badge!.x);
+    expect(nameOnDiv3!.globalAlpha).toBe(1);
+
+    // Focusing i: 2 DIVIDE_10 reveals light-blue i: 2 between spell name & × 10
+    const div2RowId = resolveTreeNodeTarget(divTrace.compressedTrees, '**/DIVIDE_10/DIVIDE_10')!;
+    const divTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, divTrace, {
+        modules: ['evalTree'],
+        pacing: 'normal',
+        treeFocusCues: [{ step: divTrace.totalSteps, target: div2RowId }],
+      });
+    });
+    const mockDivFocused = createMockCanvasContext(800, 600);
+    renderFrame(mockDivFocused.ctx, divTl.evaluateStepFrame(divTl.totalSteps, 1), cfgEn, {
+      sprites: mockSprites,
+    });
+    const i2Badge = mockDivFocused.fillTexts.find((t) => t.text === 'i: 2');
+    expect(i2Badge).toBeDefined();
+    expect(i2Badge!.fillStyle).toBe('#7dd3fc');
+    const x10OnDiv2 = mockDivFocused.fillTexts.find(
+      (t) => t.text === '× 10' && Math.abs(t.y - i2Badge!.y) <= 1,
+    );
+    expect(x10OnDiv2).toBeDefined();
+    expect(x10OnDiv2!.x).toBeGreaterThan(i2Badge!.x);
   });
 });

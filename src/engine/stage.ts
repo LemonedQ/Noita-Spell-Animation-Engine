@@ -407,6 +407,10 @@ export function applyStepOpsToState(
           castNumber: Number(p.castNumber ?? next.castNumber),
           edgeType: (p.edgeType as CompressedTreeNode['edgeType']) ?? 'draw',
           timerFrames: typeof p.timerFrames === 'number' ? p.timerFrames : undefined,
+          recursionLevel: typeof p.recursionLevel === 'number' ? p.recursionLevel : undefined,
+          recursionLimited: p.recursionLimited === true ? true : undefined,
+          iteration: typeof p.iteration === 'number' ? p.iteration : undefined,
+          iterationLimited: p.iterationLimited === true ? true : undefined,
           repeatCount: 1,
           stepIndices: [nextStepIndex],
           signature: String(p.rowId),
@@ -476,7 +480,13 @@ export function applyStepOpsToState(
       case 'mark_recursion_limit': {
         const rowId = String(p.rowId);
         const target = findTreeNode(next.compressedTrees, rowId);
-        if (target) target.recursionLimited = true;
+        if (target) {
+          target.recursionLimited = true;
+          target.recursionLevel =
+            typeof p.recursionLevel === 'number'
+              ? p.recursionLevel
+              : (target.recursionLevel ?? 3);
+        }
         break;
       }
       case 'set_compressed_trees': {

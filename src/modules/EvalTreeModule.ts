@@ -151,7 +151,7 @@ function getEdgeBadgeLabel(node: CompressedTreeNode, locale: Locale): string | n
   if (node.edgeType === 'timer') return locale === 'zh-cn' ? `定时${node.timerFrames ?? 0}f` : `TMR ${node.timerFrames ?? 0}f`;
   if (node.edgeType === 'death_trigger') return locale === 'zh-cn' ? '失效' : 'DTH';
   if (node.edgeType === 'divide') return locale === 'zh-cn' ? '分裂' : 'DIV';
-  if (node.edgeType === 'copy') return locale === 'zh-cn' ? '复制' : 'CPY';
+  if (node.edgeType === 'copy') return locale === 'zh-cn' ? '复制' : 'ACT';
   return null;
 }
 
@@ -273,6 +273,12 @@ function drawTreeRowsList(
       cursorX += bw + 6;
     }
 
+    // Dim row starting from spell icon when recursion limit is exceeded
+    ctx.save();
+    if (row.node.recursionLimited) {
+      ctx.globalAlpha *= 0.5;
+    }
+
     // Crisp integer-scaled pixel spell icon
     const info = resolveRowSpellInfo(row.node.actionId, config.locale, catalogMap, translations);
     const iconX = Math.round(cursorX);
@@ -298,33 +304,48 @@ function drawTreeRowsList(
       ctx.fillStyle = 'rgba(8, 10, 15, 0.95)';
       ctx.fillText(info.label, cursorX + 1, midY + 1);
     }
-    ctx.fillStyle = row.node.recursionLimited ? theme.accentDanger : theme.textPrimary;
+    ctx.fillStyle = theme.textPrimary;
     ctx.fillText(info.label, cursorX, midY);
     cursorX += ctx.measureText(info.label).width + 8;
 
-    // Compressed repeat count badge (× N) in sharp rect + Ubuntu Mono
-    if (row.node.repeatCount > 1) {
-      const repText = `× ${row.node.repeatCount}`;
+    const drawPill = (text: string, bg: string, fg: string) => {
       ctx.font = getMonoFont(12, config, 'bold');
-      const pw = ctx.measureText(repText).width + 12;
+      const pw = ctx.measureText(text).width + 12;
       drawSharpRect(ctx, cursorX, y + 3.5, pw, rowHeight - 7);
-      ctx.fillStyle = '#2a2410';
+      ctx.fillStyle = bg;
       ctx.fill();
-      ctx.fillStyle = theme.accentDivide;
+      ctx.fillStyle = fg;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(repText, cursorX + pw / 2, midY);
+      ctx.fillText(text, cursorX + pw / 2, midY);
       cursorX += pw + 6;
+    };
+
+    // Recursion depth badge (r: N): hidden unless exceeded or focused
+    const recLevel = row.node.recursionLevel ?? (row.node.recursionLimited ? 3 : undefined);
+    if (recLevel !== undefined && (row.node.recursionLimited === true || isActive)) {
+      if (row.node.recursionLimited) {
+        drawPill(`r: ${recLevel}`, '#351418', theme.accentDanger);
+      } else {
+        drawPill(`r: ${recLevel}`, '#0f291e', theme.accentDraw);
+      }
     }
 
-    if (row.node.recursionLimited) {
-      const recText = config.locale === 'zh-cn' ? '[REC LIMIT]' : '[REC LIMIT]';
-      ctx.fillStyle = theme.accentDanger;
-      ctx.font = getMonoFont(11, config, 'bold');
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(recText, cursorX, midY);
+    // Divide iteration depth badge (i: M): hidden unless exceeded or focused
+    if (row.node.iteration !== undefined && (row.node.iterationLimited === true || isActive)) {
+      if (row.node.iterationLimited) {
+        drawPill(`i: ${row.node.iteration}`, '#351418', theme.accentDanger);
+      } else {
+        drawPill(`i: ${row.node.iteration}`, '#102536', '#7dd3fc');
+      }
     }
+
+    // Compressed repeat count badge (× N) in sharp rect + Ubuntu Mono
+    if (row.node.repeatCount > 1) {
+      drawPill(`× ${row.node.repeatCount}`, '#2a2410', theme.accentDivide);
+    }
+
+    ctx.restore();
   }
 }
 
@@ -396,6 +417,7 @@ export interface FullTreeRenderOptions {
   monoFontFamily?: string;
   theme?: Partial<RenderConfig['theme']>;
   truncated?: boolean;
+  activeRowId?: string | null;
   sprites?: SpriteLoader;
   catalogMap?: Map<string, SpellDefinition>;
   translations?: TranslationStore;
@@ -412,7 +434,7 @@ export function measureCompressedTreeCanvas(
   for (const r of rows) {
     if (r.depth > maxDepth) maxDepth = r.depth;
   }
-  const width = Math.max(480, pad * 2 + maxDepth * 22 + 360);
+  const width = Math.max(480, pad * 2 + maxDepth * 22 + 400);
   const footerH = options.truncated ? 34 : 0;
   const height = Math.max(120, pad * 2 + Math.max(1, rows.length) * rowHeight + footerH);
   return { width, height, rowHeight, rows };
@@ -454,7 +476,7 @@ export function renderFullCompressedTree(
     metrics.rowHeight,
     0,
     metrics.height,
-    null,
+    options.activeRowId ?? null,
     renderCfg,
     options.sprites,
     options.catalogMap,

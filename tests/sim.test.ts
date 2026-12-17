@@ -821,4 +821,96 @@ table.insert(actions, {
     expect(allTrace.startDeck.map((c) => c.usesRemaining)).toEqual([-1, -1]);
     expect(allTrace.events.some((e) => e.type === 'uses_changed')).toBe(false);
   });
+
+  it('tracks recursionLevel/recursionLimited and Divide iteration/iterationLimited accurately in compressed trees', async () => {
+    // 1. Recursive chain: TAU(r:0) -> GAMMA(r:1) -> OMEGA(r:2) -> TAU(blocked at r:3, recursionLimited: true)
+    const recTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 5000,
+        capacity: 4,
+        spells: [{ id: 'TAU' }, { id: 'GAMMA' }, { id: 'LIGHT_BULLET' }, { id: 'OMEGA' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+    const tauRoot = recTrace.compressedTrees[0].children.find((c) => c.actionId === 'TAU');
+    expect(tauRoot?.recursionLevel).toBe(0);
+    expect(tauRoot?.recursionLimited).toBeUndefined();
+
+    const gammaNode = tauRoot?.children.find((c) => c.actionId === 'GAMMA');
+    expect(gammaNode?.recursionLevel).toBe(1);
+    expect(gammaNode?.recursionLimited).toBeUndefined();
+
+    const omegaNode = gammaNode?.children.find((c) => c.actionId === 'OMEGA');
+    expect(omegaNode?.recursionLevel).toBe(2);
+    expect(omegaNode?.recursionLimited).toBeUndefined();
+
+    const blockedTau = omegaNode?.children.find((c) => c.actionId === 'TAU');
+    expect(blockedTau?.recursionLimited).toBe(true);
+    expect(blockedTau?.recursionLevel).toBe(3);
+    expect(blockedTau?.edgeType).toBe('copy');
+
+    // Non-recursive spell has no recursionLevel or iteration
+    const sparkNode = omegaNode?.children.find((c) => c.actionId === 'LIGHT_BULLET');
+    expect(sparkNode?.recursionLevel).toBeUndefined();
+    expect(sparkNode?.iteration).toBeUndefined();
+
+    // 2. Divide By 10 chain: i:1 -> i:2 -> i:3 (iterationLimited: true)
+    const div10Trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 5000,
+        capacity: 4,
+        spells: [{ id: 'DIVIDE_10' }, { id: 'DIVIDE_10' }, { id: 'DIVIDE_10' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 1000 },
+    );
+    const d1 = div10Trace.compressedTrees[0].children.find((c) => c.actionId === 'DIVIDE_10');
+    expect(d1?.iteration).toBe(1);
+    expect(d1?.iterationLimited).toBeUndefined();
+    const d2 = d1?.children.find((c) => c.actionId === 'DIVIDE_10');
+    expect(d2?.iteration).toBe(2);
+    expect(d2?.iterationLimited).toBeUndefined();
+    const d3 = d2?.children.find((c) => c.actionId === 'DIVIDE_10');
+    expect(d3?.iteration).toBe(3);
+    expect(d3?.iterationLimited).toBe(true);
+    expect(d3?.repeatCount).toBe(10);
+
+    // 3. Divide By 2 chain: limit is iter >= 5 (i:4 is NOT limited, i:5 IS limited)
+    const div2Trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 5000,
+        capacity: 6,
+        spells: [
+          { id: 'DIVIDE_2' },
+          { id: 'DIVIDE_2' },
+          { id: 'DIVIDE_2' },
+          { id: 'DIVIDE_2' },
+          { id: 'DIVIDE_2' },
+          { id: 'LIGHT_BULLET' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 500 },
+    );
+    let cur = div2Trace.compressedTrees[0].children[0];
+    expect(cur.iteration).toBe(1);
+    expect(cur.iterationLimited).toBeUndefined();
+    cur = cur.children[0];
+    expect(cur.iteration).toBe(2);
+    expect(cur.iterationLimited).toBeUndefined();
+    cur = cur.children[0];
+    expect(cur.iteration).toBe(3);
+    expect(cur.iterationLimited).toBeUndefined();
+    cur = cur.children[0];
+    expect(cur.iteration).toBe(4);
+    expect(cur.iterationLimited).toBeUndefined();
+    cur = cur.children[0];
+    expect(cur.actionId).toBe('DIVIDE_2');
+    expect(cur.iteration).toBe(5);
+    expect(cur.iterationLimited).toBe(true);
+  });
 });

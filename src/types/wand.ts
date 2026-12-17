@@ -97,6 +97,7 @@ export interface CustomSpellDef {
   maxUses?: number;
   neverUnlimited?: boolean;
   recursive?: boolean;
+  iterationLimit?: number;
   sprite?: string;
   sourceUrl?: string;
   relatedProjectiles?: string[];

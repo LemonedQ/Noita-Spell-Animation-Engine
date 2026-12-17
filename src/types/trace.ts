@@ -135,7 +135,10 @@ export interface CompressedTreeNode {
   castNumber: number;
   edgeType: EdgeType;
   timerFrames?: number;
+  recursionLevel?: number;
   recursionLimited?: boolean;
+  iteration?: number;
+  iterationLimited?: boolean;
   flavorProjectiles?: string[];
   repeatCount: number;
   stepIndices: number[];

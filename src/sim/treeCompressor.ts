@@ -15,6 +15,13 @@ interface OpenFrame {
   wasMergedIntoPrev: boolean;
 }
 
+const VANILLA_DIVIDE_LIMITS: Record<string, number> = {
+  DIVIDE_2: 5,
+  DIVIDE_3: 4,
+  DIVIDE_4: 4,
+  DIVIDE_10: 3,
+};
+
 function computeSignature(node: CompressedTreeNode): string {
   const flavor = (node.flavorProjectiles ?? []).join(',');
   const childSig = node.children.map((c) => `${c.signature}x${c.repeatCount}`).join(';');
@@ -22,7 +29,10 @@ function computeSignature(node: CompressedTreeNode): string {
     node.actionId,
     node.edgeType,
     node.timerFrames ?? '',
+    node.recursionLevel ?? '',
     node.recursionLimited ? '1' : '0',
+    node.iteration ?? '',
+    node.iterationLimited ? '1' : '0',
     flavor,
     `[${childSig}]`,
   ].join('|');
@@ -105,7 +115,10 @@ export class OnlineTreeCompressor {
       castNumber: mergedNode.castNumber,
       edgeType: mergedNode.edgeType,
       timerFrames: mergedNode.timerFrames,
+      recursionLevel: mergedNode.recursionLevel,
       recursionLimited: mergedNode.recursionLimited,
+      iteration: mergedNode.iteration,
+      iterationLimited: mergedNode.iterationLimited,
       flavorProjectiles: mergedNode.flavorProjectiles ? [...mergedNode.flavorProjectiles] : undefined,
       repeatCount: 1,
       stepIndices: [lastStep],
@@ -155,6 +168,23 @@ export class OnlineTreeCompressor {
       const edgeType = String(info.edgeType ?? 'draw') as EdgeType;
       const timerFrames = typeof info.timerFrames === 'number' ? info.timerFrames : undefined;
       const nodeId = String(info.nodeId ?? '');
+      const recursionLevel =
+        info.isRecursive === true && typeof info.recursionLevel === 'number'
+          ? info.recursionLevel
+          : undefined;
+      const isDivide =
+        info.isDivide === true ||
+        Object.prototype.hasOwnProperty.call(VANILLA_DIVIDE_LIMITS, actionId);
+      const iteration =
+        isDivide && typeof info.iteration === 'number' ? info.iteration : undefined;
+      const iterationLimited =
+        isDivide &&
+        iteration !== undefined &&
+        (info.iterationLimited === true ||
+          (VANILLA_DIVIDE_LIMITS[actionId] !== undefined &&
+            iteration >= VANILLA_DIVIDE_LIMITS[actionId]))
+          ? true
+          : undefined;
 
       const prevSibling = parentNode.children[parentNode.children.length - 1];
       const canLiveMergeLeaf =
@@ -163,7 +193,10 @@ export class OnlineTreeCompressor {
         prevSibling.actionId === actionId &&
         prevSibling.edgeType === edgeType &&
         prevSibling.timerFrames === timerFrames &&
-        !prevSibling.recursionLimited;
+        prevSibling.recursionLevel === recursionLevel &&
+        !prevSibling.recursionLimited &&
+        prevSibling.iteration === iteration &&
+        Boolean(prevSibling.iterationLimited) === Boolean(iterationLimited);
 
       if (canLiveMergeLeaf) {
         prevSibling.repeatCount += 1;
@@ -184,6 +217,9 @@ export class OnlineTreeCompressor {
         castNumber: ev.castNumber,
         edgeType,
         timerFrames,
+        recursionLevel,
+        iteration,
+        iterationLimited,
         repeatCount: 1,
         stepIndices: [ev.stepIndex],
         signature: '',
@@ -205,12 +241,16 @@ export class OnlineTreeCompressor {
       if (!parentFrame) return undefined;
       const parentNode = this.ensureUnmergedForChild(parentFrame);
       const actionId = String(info.actionId ?? '');
+      const edgeType = String(info.edgeType ?? 'copy') as EdgeType;
+      const recursionLevel = typeof info.recursionLevel === 'number' ? info.recursionLevel : 3;
 
       const prevSibling = parentNode.children[parentNode.children.length - 1];
       if (
         prevSibling &&
         prevSibling.recursionLimited &&
         prevSibling.actionId === actionId &&
+        prevSibling.edgeType === edgeType &&
+        prevSibling.recursionLevel === recursionLevel &&
         prevSibling.children.length === 0
       ) {
         prevSibling.repeatCount += 1;
@@ -223,7 +263,8 @@ export class OnlineTreeCompressor {
         parentRowId: parentNode.rowId,
         actionId,
         castNumber: ev.castNumber,
-        edgeType: 'copy',
+        edgeType,
+        recursionLevel,
         recursionLimited: true,
         repeatCount: 1,
         stepIndices: [ev.stepIndex],
@@ -313,19 +354,19 @@ export function formatCompressedTreeText(
     } else if (node.edgeType === 'divide') {
       parts.push(locale === 'zh-cn' ? '[分裂]' : '[Divide]');
     } else if (node.edgeType === 'copy') {
-      parts.push(locale === 'zh-cn' ? '[复制]' : '[Copy]');
-    }
-    if (node.recursionLimited) {
-      parts.push(locale === 'zh-cn' ? '[递归上限]' : '[Recursion Limit]');
+      parts.push(locale === 'zh-cn' ? '[复制]' : '[ACT]');
     }
     return parts.length > 0 ? `${parts.join(' ')} ` : '';
   };
 
   const walk = (node: CompressedTreeNode, prefix: string, isLast: boolean) => {
     const branch = isLast ? '└── ' : '├── ';
+    const recSuffix = node.recursionLimited ? ` [r: ${node.recursionLevel ?? 3}]` : '';
+    const iterSuffix =
+      node.iterationLimited && node.iteration !== undefined ? ` [i: ${node.iteration}]` : '';
     const repeatSuffix = node.repeatCount > 1 ? ` × ${node.repeatCount}` : '';
     const idSuffix = options.showIds ? ` [${node.rowId}]` : '';
-    const label = `${formatBadge(node)}${getLabel(node.actionId)}${repeatSuffix}${idSuffix}`;
+    const label = `${formatBadge(node)}${getLabel(node.actionId)}${recSuffix}${iterSuffix}${repeatSuffix}${idSuffix}`;
     lines.push(`${prefix}${branch}${label}`);
 
     const childPrefix = prefix + (isLast ? '    ' : '│   ');
@@ -366,6 +407,8 @@ const EDGE_ALIAS_MAP: Record<string, EdgeType> = {
   DEATH_TRIGGER: 'death_trigger',
   DIV: 'divide',
   DIVIDE: 'divide',
+  ACT: 'copy',
+  ACTION: 'copy',
   CPY: 'copy',
   COPY: 'copy',
   AC: 'always_cast',

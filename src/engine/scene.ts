@@ -221,7 +221,7 @@ export async function buildSceneTimeline(
         [opFocusTreeNode(p.target)],
         p.duration,
       ),
-    markRecursionLimit: (p) => makeTask('markRecursionLimit', [opMarkRecursionLimit(p.rowId)], p.duration),
+    markRecursionLimit: (p) => makeTask('markRecursionLimit', [opMarkRecursionLimit(p.rowId, p.recursionLevel)], p.duration),
 
     updateCastState: (p) => makeTask('updateCastState', [opUpdateCastState(p.snapshot, p.deltas)], p.duration),
     setMana: (p) => makeTask('setMana', [opSetMana(p.mana, p.manaMax)], p.duration),

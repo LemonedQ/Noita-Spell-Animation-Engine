@@ -6,6 +6,13 @@ dofile("data/scripts/gun/gun.lua")
 local __raw_table_insert = table.insert
 local __raw_table_remove = table.remove
 
+local __divide_iteration_limits = {
+  DIVIDE_2 = 5,
+  DIVIDE_3 = 4,
+  DIVIDE_4 = 4,
+  DIVIDE_10 = 3,
+}
+
 local function copy_table_shallow(src)
   local dst = {}
   if src == nil then return dst end
@@ -200,6 +207,7 @@ function __mae_register_custom_spell(def)
   action_obj.max_uses = def.maxUses ~= nil and def.maxUses or -1
   action_obj.never_unlimited = def.neverUnlimited == true
   action_obj.recursive = def.recursive == true
+  action_obj.iteration_limit = def.iterationLimit
   action_obj.related_projectiles = def.relatedProjectiles
   action_obj.original_action = fn
   action_obj.action = fn
@@ -495,6 +503,10 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
     tracer.current_explanation = action.id
     tracer.pending_shot_edge = nil
 
+    local iter_limit = action.iteration_limit or __divide_iteration_limits[action.id]
+    local is_divide = iter_limit ~= nil
+    local is_recursive = action.recursive == true
+
     tracer.emit("action_start", {
       nodeId = node_id,
       parentId = node.parentId,
@@ -502,8 +514,11 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
       instanceId = action.__mae_instance_id,
       edgeType = edge_type,
       timerFrames = node.timerFrames,
+      isRecursive = is_recursive,
       recursionLevel = node.recursionLevel,
+      isDivide = is_divide,
       iteration = node.iteration,
+      iterationLimited = is_divide and (node.iteration >= iter_limit) or false,
       drawStep = node.drawStep,
       drawTotal = node.drawTotal,
     })
@@ -840,11 +855,18 @@ check_recursion = function(data, rec_)
   if tracer ~= nil and rec == -1 and data ~= nil then
     tracer.node_counter = tracer.node_counter + 1
     local node_id = "n" .. tostring(tracer.node_counter)
+    local parent = tracer.current_node
+    local edge_type = "copy"
+    if parent ~= nil and parent.action_id ~= nil and string.sub(parent.action_id, 1, 7) == "DIVIDE_" then
+      edge_type = "divide"
+    end
     tracer.emit("recursion_limit", {
       nodeId = node_id,
-      parentId = tracer.current_node and tracer.current_node.nodeId or nil,
+      parentId = parent and parent.nodeId or nil,
       actionId = data.id,
-      recursionLevel = recursion_level,
+      edgeType = edge_type,
+      isRecursive = true,
+      recursionLevel = (rec_ or 0) + 1,
     })
   end
   return rec
