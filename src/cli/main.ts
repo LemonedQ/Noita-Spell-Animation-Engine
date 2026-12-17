@@ -436,7 +436,7 @@ program
     if (fs.existsSync(input) && fs.statSync(input).isFile()) {
       const ext = path.extname(input).toLowerCase();
       const raw = fs.readFileSync(input, 'utf8');
-      if (/\{\{\s*Wand(?:2|_Card|\s+Card)?\b/i.test(raw)) {
+      if (/\{\{\s*Wand(?:[23]|_Card|\s+Card)?\b/i.test(raw)) {
         const preTrans = new TranslationStore(resolveAssetPaths(simOpts).noitaDir);
         wand = parseWikiWand2(raw, preTrans);
       } else {

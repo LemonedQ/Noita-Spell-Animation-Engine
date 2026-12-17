@@ -208,4 +208,42 @@ render:
       'ACIDSHOT',
     ]);
   });
+
+  it('parses {{Wand3}} template with numbered spells, Spell duplication, and mod spell DRAW_EAT', () => {
+    const store = new TranslationStore();
+    const wand3Template = `{{Wand3
+| capacity = 10
+| shuffle = No
+| spellsCast = 1
+| alwaysCasts = 
+| spell1 = Add trigger
+| spell2 = Chainsaw
+| spell3 = DRAW_EAT
+| spell4 = Divide by 10
+| spell5 = Divide by 10
+| spell6 = Spell duplication
+| spell7 = Spark bolt
+| spell8 = Divide by 10
+| spell9 = Divide by 10
+| spell10 = Damage Plus
+}}`;
+
+    const wand = parseWikiWand2(wand3Template, store);
+    expect(wand.capacity).toBe(10);
+    expect(wand.shuffleDeckWhenEmpty).toBe(false);
+    expect(wand.actionsPerRound).toBe(1);
+    expect(wand.alwaysCasts).toEqual([]);
+    expect(wand.spells.map((s) => s.id)).toEqual([
+      'ADD_TRIGGER',
+      'CHAINSAW',
+      'DRAW_EAT',
+      'DIVIDE_10',
+      'DIVIDE_10',
+      'DUPLICATE',
+      'LIGHT_BULLET',
+      'DIVIDE_10',
+      'DIVIDE_10',
+      'DAMAGE',
+    ]);
+  });
 });

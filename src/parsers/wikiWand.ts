@@ -53,7 +53,7 @@ function collectNumberedSpells(
 }
 
 /**
- * Parses a Noita Wiki {{Wand|...}}, {{Wand2|...}}, or {{Wand_Card|...}} MediaWiki template string into a WandConfig.
+ * Parses a Noita Wiki {{Wand|...}}, {{Wand2|...}}, {{Wand3|...}}, or {{Wand_Card|...}} MediaWiki template string into a WandConfig.
  * Supports both comma-separated `| spells = ...` and numbered `| spell1 = ... | spell2 = ...` formats.
  */
 export function parseWikiWand2(
@@ -61,7 +61,7 @@ export function parseWikiWand2(
   translations = new TranslationStore(),
 ): WandConfig {
   const trimmed = template.trim();
-  const match = trimmed.match(/\{\{\s*Wand(?:2|_Card|\s+Card)?\b([\s\S]*?)\}\}/i);
+  const match = trimmed.match(/\{\{\s*Wand(?:[23]|_Card|\s+Card)?\b([\s\S]*?)\}\}/i);
   const body = match ? match[1] : trimmed;
 
   const fields = new Map<string, string>();
