@@ -154,11 +154,41 @@ export interface ProjectileGroup {
   castState: CastStateSnapshot;
 }
 
+export type CardZone = 'deck' | 'hand' | 'discarded' | 'alwaysCast';
+
+export type BulkTransferKind =
+  | 'hand_to_discarded'
+  | 'discarded_to_deck'
+  | 'reset_discard'
+  | 'spell_skip';
+
+export interface BulkCardMoveItem {
+  kind: 'move';
+  actionId: string;
+  instanceId: number;
+  source: CardZone;
+  dest: CardZone;
+  fromIndex: number;
+  toIndex: number;
+  isWrap?: boolean;
+}
+
+export interface BulkCardDestroyItem {
+  kind: 'remove_always_cast' | 'remove_depleted';
+  actionId: string;
+  instanceId: number;
+  source: 'hand';
+  fromIndex: number;
+}
+
+export type BulkTransferItem = BulkCardMoveItem | BulkCardDestroyItem;
+
 export type TraceEventType =
   | 'cast_start'
   | 'order_deck'
   | 'always_cast_add'
   | 'card_move'
+  | 'bulk_card_transfer'
   | 'not_enough_mana'
   | 'no_uses_left'
   | 'action_start'

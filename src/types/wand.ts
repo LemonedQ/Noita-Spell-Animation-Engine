@@ -109,4 +109,6 @@ export interface SimulationOptions {
   noitaDir?: string;
   /** Optional mod configuration. */
   mods?: ModConfig;
+  /** @internal Coalesce consecutive spell-driven pure skips (default true). */
+  coalesceSpellSkips?: boolean;
 }

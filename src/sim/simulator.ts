@@ -1,7 +1,10 @@
 import { resolveAssetPaths, getBackgroundSpritePath } from '../assets/index.js';
 import { TranslationStore } from '../assets/translations.js';
 import type {
+  BulkTransferItem,
+  BulkTransferKind,
   CardInstance,
+  CardZone,
   CastStateSnapshot,
   CompressedTreeNode,
   EnvConfig,
@@ -50,6 +53,185 @@ function normalizeCardList(raw: unknown): CardInstance[] {
     type: Number(item.type ?? 0) as SpellType,
     mana: Number(item.mana ?? 10),
   }));
+}
+
+function normalizeBulkTransferItems(raw: unknown): BulkTransferItem[] {
+  return toJsArray<Record<string, unknown>>(raw).map((item) => {
+    const kind = String(item.kind ?? 'move');
+    if (kind === 'remove_always_cast' || kind === 'remove_depleted') {
+      return {
+        kind,
+        actionId: String(item.actionId ?? ''),
+        instanceId: Number(item.instanceId ?? 0),
+        source: 'hand',
+        fromIndex: Number(item.fromIndex ?? 0),
+      };
+    }
+    return {
+      kind: 'move',
+      actionId: String(item.actionId ?? ''),
+      instanceId: Number(item.instanceId ?? 0),
+      source: String(item.source ?? 'deck') as CardZone,
+      dest: String(item.dest ?? 'discarded') as CardZone,
+      fromIndex: Number(item.fromIndex ?? 0),
+      toIndex: Number(item.toIndex ?? 0),
+      isWrap: Boolean(item.isWrap),
+    };
+  });
+}
+
+interface ZoneCardLists {
+  deck: CardInstance[];
+  hand: CardInstance[];
+  discarded: CardInstance[];
+}
+
+function isCoalesciblePureMove(
+  raw: Record<string, unknown> | null,
+  coalesceSpellSkips: boolean,
+): boolean {
+  if (!raw || String(raw.type) !== 'card_move') return false;
+  const info = (raw.info && typeof raw.info === 'object' ? raw.info : {}) as Record<string, unknown>;
+  if (info.isDraw !== false) return false;
+  const tk = typeof info.transferKind === 'string' ? info.transferKind : '';
+  if (tk === 'hand_to_discarded' || tk === 'discarded_to_deck') return true;
+  if (tk === 'spell_skip') return coalesceSpellSkips;
+  return false;
+}
+
+function getZoneCards(zones: ZoneCardLists, zone: string): CardInstance[] {
+  if (zone === 'deck') return zones.deck;
+  if (zone === 'hand') return zones.hand;
+  if (zone === 'discarded') return zones.discarded;
+  return [];
+}
+
+function createStepperCoalescer(
+  rawNext: (lightweight: boolean) => Record<string, unknown> | null,
+  options: {
+    coalesceSpellSkips: boolean;
+    initialStepIndex?: number;
+    initialZones: ZoneCardLists;
+  },
+) {
+  let pendingRaw: Record<string, unknown> | null = null;
+  let logicalStepIndex = options.initialStepIndex ?? 0;
+  let prevZones: ZoneCardLists = {
+    deck: [...options.initialZones.deck],
+    hand: [...options.initialZones.hand],
+    discarded: [...options.initialZones.discarded],
+  };
+
+  const updatePrevZones = (raw: Record<string, unknown>) => {
+    if (raw.deck !== undefined || raw.hand !== undefined || raw.discarded !== undefined) {
+      prevZones = {
+        deck: normalizeCardList(raw.deck),
+        hand: normalizeCardList(raw.hand),
+        discarded: normalizeCardList(raw.discarded),
+      };
+    }
+  };
+
+  return {
+    next(lightweight: boolean): Record<string, unknown> | null {
+      const first = pendingRaw ?? rawNext(lightweight);
+      pendingRaw = null;
+      if (!first) return null;
+
+      if (isCoalesciblePureMove(first, options.coalesceSpellSkips)) {
+        const firstInfo = (first.info && typeof first.info === 'object' ? first.info : {}) as Record<string, unknown>;
+        const firstCast = Number(first.castNumber ?? 1);
+        const firstSource = String(firstInfo.source ?? '');
+        const firstDest = String(firstInfo.dest ?? '');
+        const firstWrap = Boolean(firstInfo.isWrap);
+        const firstKind = String(firstInfo.transferKind ?? 'spell_skip') as BulkTransferKind;
+        const run: Record<string, unknown>[] = [first];
+
+        while (true) {
+          // Peek with lightweight=false so a non-matching terminator retains full state if caller later disables lightweight
+          const nxt = rawNext(false);
+          if (!nxt) break;
+          if (!isCoalesciblePureMove(nxt, options.coalesceSpellSkips)) {
+            pendingRaw = nxt;
+            break;
+          }
+          const nxtInfo = (nxt.info && typeof nxt.info === 'object' ? nxt.info : {}) as Record<string, unknown>;
+          if (
+            Number(nxt.castNumber ?? 1) !== firstCast ||
+            String(nxtInfo.source ?? '') !== firstSource ||
+            String(nxtInfo.dest ?? '') !== firstDest ||
+            Boolean(nxtInfo.isWrap) !== firstWrap ||
+            String(nxtInfo.transferKind ?? '') !== firstKind
+          ) {
+            pendingRaw = nxt;
+            break;
+          }
+          run.push(nxt);
+        }
+
+        logicalStepIndex += 1;
+
+        if (run.length === 1) {
+          const singleOut: Record<string, unknown> = {
+            ...first,
+            stepIndex: logicalStepIndex,
+          };
+          if (!lightweight) updatePrevZones(singleOut);
+          return singleOut;
+        }
+
+        const last = run[run.length - 1];
+        const preSrcCards = getZoneCards(prevZones, firstSource);
+        const postDstCards = !lightweight ? normalizeCardList(last[firstDest]) : [];
+
+        const items: BulkTransferItem[] = run.map((ev, idx) => {
+          const evInfo = (ev.info && typeof ev.info === 'object' ? ev.info : {}) as Record<string, unknown>;
+          const instanceId = Number(evInfo.instanceId ?? 0);
+          const preIdx = preSrcCards.findIndex((c) => c.instanceId === instanceId);
+          const postIdx = postDstCards.findIndex((c) => c.instanceId === instanceId);
+          return {
+            kind: 'move',
+            actionId: String(evInfo.actionId ?? ''),
+            instanceId,
+            source: firstSource as CardZone,
+            dest: firstDest as CardZone,
+            fromIndex: preIdx >= 0 ? preIdx : Math.max(0, Number(evInfo.fromIndex ?? 1) - 1),
+            toIndex: postIdx >= 0 ? postIdx : Math.max(0, postDstCards.length - run.length + idx),
+            isWrap: firstWrap,
+          };
+        });
+
+        const merged: Record<string, unknown> = {
+          ...last,
+          stepIndex: logicalStepIndex,
+          type: 'bulk_card_transfer',
+          info: {
+            transferKind: firstKind,
+            isWrap: firstWrap,
+            items,
+          },
+        };
+        if (!lightweight) updatePrevZones(merged);
+        return merged;
+      }
+
+      logicalStepIndex += 1;
+      let normalizedInfo = (first.info && typeof first.info === 'object' ? first.info : {}) as Record<string, unknown>;
+      if (String(first.type) === 'bulk_card_transfer') {
+        normalizedInfo = {
+          ...normalizedInfo,
+          items: normalizeBulkTransferItems(normalizedInfo.items),
+        };
+      }
+      const out: Record<string, unknown> = {
+        ...first,
+        stepIndex: logicalStepIndex,
+        info: normalizedInfo,
+      };
+      if (!lightweight) updatePrevZones(out);
+      return out;
+    },
+  };
 }
 
 function normalizeCastState(raw: unknown): CastStateSnapshot {
@@ -284,6 +466,12 @@ export async function simulateWand(
     const startDeck = normalizeCardList(stepper.startDeck);
     const alwaysCasts = normalizeCardList(stepper.alwaysCasts);
 
+    const coalescer = createStepperCoalescer((lw) => nextStep(stepperId, lw), {
+      coalesceSpellSkips: options.coalesceSpellSkips !== false,
+      initialStepIndex: 0,
+      initialZones: { deck: startDeck, hand: [], discarded: [] },
+    });
+
     const compressor = new OnlineTreeCompressor();
     const events: TraceEvent[] = [];
     const projectileGroups: ProjectileGroup[] = [];
@@ -294,14 +482,14 @@ export async function simulateWand(
       while (true) {
         if (events.length >= effectiveMaxSteps) {
           // Probe one step to verify whether simulation actually still has more steps
-          const peek = nextStep(stepperId, true);
+          const peek = coalescer.next(true);
           if (peek !== null) {
             truncated = true;
           }
           break;
         }
 
-        const raw = nextStep(stepperId, false);
+        const raw = coalescer.next(false);
         if (!raw) break;
 
         const evType = String(raw.type) as TraceEventType;
@@ -429,11 +617,18 @@ export async function createStreamingSession(
     stepperId: number,
   ) => void;
 
+  const coalesceSpellSkips = options.coalesceSpellSkips !== false;
+
   let stepper = createStepper(toLuaWandConfig(wand, maxCasts, stopOnReload), env);
   let stepperId = Number(stepper.stepperId);
   const startDeck = normalizeCardList(stepper.startDeck);
   const alwaysCasts = normalizeCardList(stepper.alwaysCasts);
   const initialLuaCp = stepper.initialCheckpoint as Record<string, unknown>;
+  let liveCoalescer = createStepperCoalescer((lw) => nextStep(stepperId, lw), {
+    coalesceSpellSkips,
+    initialStepIndex: 0,
+    initialZones: { deck: startDeck, hand: [], discarded: [] },
+  });
 
   let compressor = new OnlineTreeCompressor();
   let projectileGroups: ProjectileGroup[] = [];
@@ -493,7 +688,7 @@ export async function createStreamingSession(
 
   const advanceLiveOneStep = (): boolean => {
     if (finished) return false;
-    const raw = nextStep(stepperId, false);
+    const raw = liveCoalescer.next(false);
     if (!raw) {
       finished = true;
       return false;
@@ -557,6 +752,11 @@ export async function createStreamingSession(
     if (targetStep === 0) {
       stepper = createStepper(toLuaWandConfig(wand, maxCasts, stopOnReload), env);
       stepperId = Number(stepper.stepperId);
+      liveCoalescer = createStepperCoalescer((lw) => nextStep(stepperId, lw), {
+        coalesceSpellSkips,
+        initialStepIndex: 0,
+        initialZones: { deck: startDeck, hand: [], discarded: [] },
+      });
       compressor = new OnlineTreeCompressor();
       projectileGroups = [];
       windowBuffer = [];
@@ -580,6 +780,18 @@ export async function createStreamingSession(
       cp.stepIndex === 0 ? undefined : cp.luaCheckpoint,
     );
     stepperId = Number(stepper.stepperId);
+    liveCoalescer = createStepperCoalescer((lw) => nextStep(stepperId, lw), {
+      coalesceSpellSkips,
+      initialStepIndex: cp.stepIndex,
+      initialZones:
+        cp.stepIndex === 0
+          ? { deck: startDeck, hand: [], discarded: [] }
+          : {
+              deck: normalizeCardList(cp.luaCheckpoint.deck),
+              hand: [],
+              discarded: normalizeCardList(cp.luaCheckpoint.discarded),
+            },
+    });
     compressor = cp.compressor.cloneState();
     projectileGroups = cloneProjectileGroups(cp.projectileGroups);
     windowBuffer = [];
@@ -590,14 +802,15 @@ export async function createStreamingSession(
 
     while (currentStep < targetStep) {
       const nextNum = currentStep + 1;
-      const isLightweight = nextNum < recordStart;
-      const raw = nextStep(stepperId, isLightweight);
+      const shouldRecord = nextNum >= recordStart;
+      const isLightweight = nextNum < recordStart - 1;
+      const raw = liveCoalescer.next(isLightweight);
       if (!raw) {
         finished = true;
         break;
       }
       currentStep = Number(raw.stepIndex);
-      if (isLightweight) {
+      if (!shouldRecord) {
         const lightEv: TraceEvent = {
           stepIndex: currentStep,
           castNumber: Number(raw.castNumber ?? 1),
@@ -674,6 +887,11 @@ export async function createStreamingSession(
       // Use a fresh isolated stepper so active UI session cursor is untouched
       const exportStepper = createStepper(toLuaWandConfig(wand, maxCasts, stopOnReload), env);
       const exportStepperId = Number(exportStepper.stepperId);
+      const exportCoalescer = createStepperCoalescer((lw) => nextStep(exportStepperId, lw), {
+        coalesceSpellSkips,
+        initialStepIndex: 0,
+        initialZones: { deck: startDeck, hand: [], discarded: [] },
+      });
       const exportCompressor = new OnlineTreeCompressor();
       const exportEvents: TraceEvent[] = [];
       const exportGroups: ProjectileGroup[] = [];
@@ -681,14 +899,15 @@ export async function createStreamingSession(
 
       try {
         for (let step = 1; step <= end; step++) {
-          const isLightweight = step < start;
-          const raw = nextStep(exportStepperId, isLightweight);
+          const shouldRecord = step >= start;
+          const isLightweight = step < start - 1;
+          const raw = exportCoalescer.next(isLightweight);
           if (!raw) break;
 
           const castNumber = Number(raw.castNumber ?? 1);
           if (castNumber > totalCasts) totalCasts = castNumber;
 
-          if (isLightweight) {
+          if (!shouldRecord) {
             const lightEv: TraceEvent = {
               stepIndex: Number(raw.stepIndex),
               castNumber,

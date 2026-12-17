@@ -1,6 +1,7 @@
 import { cloneCompressedTrees } from '../sim/treeCompressor.js';
 import type {
   ActiveActionFrame,
+  BulkTransferItem,
   CardInstance,
   CastStateDelta,
   CastStateSnapshot,
@@ -282,6 +283,56 @@ export function applyStepOpsToState(
               alpha: 1,
               lineWidth: 2.5,
             };
+          }
+        }
+        break;
+      }
+      case 'bulk_card_transfer': {
+        const items = Array.isArray(p.items) ? (p.items as BulkTransferItem[]) : [];
+        const removedIds: Record<'deck' | 'hand' | 'discarded' | 'alwaysCast', Set<number>> = {
+          deck: new Set<number>(),
+          hand: new Set<number>(),
+          discarded: new Set<number>(),
+          alwaysCast: new Set<number>(),
+        };
+        const movedByDest: Record<'deck' | 'hand' | 'discarded' | 'alwaysCast', Array<{ card: CardInstance; toIndex: number }>> = {
+          deck: [],
+          hand: [],
+          discarded: [],
+          alwaysCast: [],
+        };
+
+        for (const item of items) {
+          const srcList = getZoneList(next, item.source);
+          let found = srcList.find((c) => c.instanceId === item.instanceId);
+          if (!found && item.fromIndex >= 0 && item.fromIndex < srcList.length) {
+            found = srcList[item.fromIndex];
+          }
+          if (!found) continue;
+          removedIds[item.source].add(found.instanceId);
+          if (item.kind === 'move') {
+            movedByDest[item.dest].push({ card: found, toIndex: item.toIndex });
+          }
+        }
+
+        if (removedIds.deck.size > 0) {
+          next.deck = next.deck.filter((c) => !removedIds.deck.has(c.instanceId));
+        }
+        if (removedIds.hand.size > 0) {
+          next.hand = next.hand.filter((c) => !removedIds.hand.has(c.instanceId));
+        }
+        if (removedIds.discarded.size > 0) {
+          next.discarded = next.discarded.filter((c) => !removedIds.discarded.has(c.instanceId));
+        }
+
+        for (const destZone of ['deck', 'hand', 'discarded', 'alwaysCast'] as const) {
+          const entries = movedByDest[destZone];
+          if (entries.length === 0) continue;
+          entries.sort((a, b) => a.toIndex - b.toIndex);
+          const dstList = getZoneList(next, destZone);
+          for (const entry of entries) {
+            const insertAt = Math.max(0, Math.min(entry.toIndex, dstList.length));
+            dstList.splice(insertAt, 0, entry.card);
           }
         }
         break;

@@ -502,4 +502,174 @@ table.insert(actions, {
     );
     expect(singleTrace.events.some((e) => e.type === 'cast_wait')).toBe(false);
   });
+
+  it('compresses large hand discard, reload/wrap, RESET, spell skips, and Mod manual loops while keeping rejections separate', async () => {
+    // 1. Large 10-card hand discard & reload each compress into 1 bulk_card_transfer, keeping order_deck separate
+    const tenSpells = Array.from({ length: 10 }, () => ({ id: 'LIGHT_BULLET' }));
+    const largeTrace = await simulateWand(
+      { actionsPerRound: 10, shuffleDeckWhenEmpty: false, manaMax: 1000, capacity: 10, spells: tenSpells },
+      {},
+      { maxCasts: 1, maxSteps: 500 },
+    );
+    const bulkHand = largeTrace.events.filter(
+      (e) => e.type === 'bulk_card_transfer' && e.info.transferKind === 'hand_to_discarded',
+    );
+    const bulkReload = largeTrace.events.filter(
+      (e) => e.type === 'bulk_card_transfer' && e.info.transferKind === 'discarded_to_deck',
+    );
+    expect(bulkHand).toHaveLength(1);
+    expect(bulkReload).toHaveLength(1);
+    expect((bulkHand[0].info.items as unknown[]).length).toBe(10);
+    expect((bulkReload[0].info.items as unknown[]).length).toBe(10);
+    expect(largeTrace.events.some((e) => e.type === 'order_deck')).toBe(true);
+
+    // 2. Native RESET produces reset_discard (hand+deck->discarded) -> discarded_to_deck -> order_deck
+    const resetTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 500,
+        spells: [{ id: 'BURST_2' }, { id: 'LIGHT_BULLET' }, { id: 'RESET' }, { id: 'SPITTER' }, { id: 'ARROW' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+    const resetDiscard = resetTrace.events.find(
+      (e) => e.type === 'bulk_card_transfer' && e.info.transferKind === 'reset_discard',
+    );
+    expect(resetDiscard).toBeDefined();
+    const resetItems = resetDiscard!.info.items as Array<{ source: string; dest: string }>;
+    expect(resetItems.some((i) => i.source === 'hand' && i.dest === 'discarded')).toBe(true);
+    expect(resetItems.some((i) => i.source === 'deck' && i.dest === 'discarded')).toBe(true);
+    expect(
+      resetTrace.events.some(
+        (e) => e.type === 'bulk_card_transfer' && e.info.transferKind === 'discarded_to_deck',
+      ),
+    ).toBe(true);
+    expect(resetTrace.events.some((e) => e.type === 'order_deck')).toBe(true);
+
+    // 3. Mod manual loops (both table.insert+hand={} and direct indexing discarded[#discarded+1]=v; discarded={})
+    const modLoopTrace = await simulateWand(
+      {
+        actionsPerRound: 3,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 500,
+        capacity: 5,
+        spells: [
+          { id: 'LIGHT_BULLET' },
+          { id: 'SPITTER' },
+          { id: 'MOD_MANUAL_CYCLE' },
+          { id: 'ARROW' },
+        ],
+      },
+      {},
+      {
+        maxCasts: 1,
+        maxSteps: 200,
+        mods: {
+          customSpells: [
+            {
+              id: 'MOD_MANUAL_CYCLE',
+              name: 'Manual Cycle',
+              type: 6,
+              mana: 0,
+              luaActionCode: `
+                for _, v in ipairs(hand) do
+                  table.insert(discarded, v)
+                end
+                hand = {}
+                for _, v in ipairs(discarded) do
+                  deck[#deck + 1] = v
+                end
+                discarded = {}
+              `,
+            },
+          ],
+        },
+      },
+    );
+    const modTransfers = modLoopTrace.events.filter((e) => e.type === 'bulk_card_transfer');
+    expect(modTransfers.some((e) => e.info.transferKind === 'hand_to_discarded')).toBe(true);
+    expect(modTransfers.some((e) => e.info.transferKind === 'discarded_to_deck')).toBe(true);
+
+    // 4. IF_ENEMY multi-card skip coalesces by default and honors internal coalesceSpellSkips: false
+    const ifWand = {
+      actionsPerRound: 1,
+      manaMax: 500,
+      spells: [
+        { id: 'IF_ENEMY' },
+        { id: 'LIGHT_BULLET' },
+        { id: 'SPITTER' },
+        { id: 'ARROW' },
+        { id: 'IF_END' },
+        { id: 'RUBBER_BALL' },
+      ],
+    };
+    const skipCoalesced = await simulateWand(ifWand, { nEnemies: 0 }, { maxCasts: 1 });
+    const skipBulk = skipCoalesced.events.find(
+      (e) => e.type === 'bulk_card_transfer' && e.info.transferKind === 'spell_skip',
+    );
+    expect(skipBulk).toBeDefined();
+    expect((skipBulk!.info.items as unknown[]).length).toBeGreaterThanOrEqual(3);
+
+    const skipUnmerged = await simulateWand(ifWand, { nEnemies: 0 }, { maxCasts: 1, coalesceSpellSkips: false });
+    expect(skipUnmerged.events.some((e) => e.info.transferKind === 'spell_skip' && e.type === 'card_move')).toBe(true);
+    expect(skipUnmerged.events.some((e) => e.type === 'bulk_card_transfer' && e.info.transferKind === 'spell_skip')).toBe(false);
+
+    // 5. not_enough_mana & no_uses_left are never merged into bulk_card_transfer
+    const rejectTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 100,
+        spells: [
+          { id: 'BOMB', usesRemaining: 0 },
+          { id: 'BOMB', usesRemaining: 0 },
+          { id: 'NUKE_GIGA' },
+          { id: 'LIGHT_BULLET' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 100 },
+    );
+    expect(rejectTrace.events.filter((e) => e.type === 'no_uses_left')).toHaveLength(2);
+    expect(rejectTrace.events.some((e) => e.type === 'not_enough_mana')).toBe(true);
+
+    // 6. Mode A and Mode B (including backward checkpoint refill & extractRange) match 100%
+    const modeBWand = {
+      actionsPerRound: 1,
+      manaMax: 500,
+      spells: [
+        { id: 'IF_ENEMY' },
+        { id: 'LIGHT_BULLET' },
+        { id: 'SPITTER' },
+        { id: 'IF_END' },
+        { id: 'BURST_2' },
+        { id: 'ARROW' },
+        { id: 'RUBBER_BALL' },
+      ],
+    };
+    const bounded = await simulateWand(modeBWand, { nEnemies: 0 }, { maxCasts: 2, maxSteps: 200, stopOnReload: false });
+    const session = await createStreamingSession(modeBWand, { nEnemies: 0 }, {
+      mode: 'streaming',
+      historyWindowSize: 10,
+      maxCasts: 2,
+      maxSteps: 200,
+      stopOnReload: false,
+    });
+    try {
+      await session.stepForward(bounded.totalSteps);
+      const backStep = Math.max(1, bounded.totalSteps - 14);
+      const backState = await session.stepBackward(bounded.totalSteps - backStep);
+      expect(backState.viewCursor).toBe(backStep);
+      expect(backState.currentEvent?.type).toBe(bounded.events[backStep - 1].type);
+      expect(backState.currentEvent?.deck.map((c) => c.instanceId)).toEqual(
+        bounded.events[backStep - 1].deck.map((c) => c.instanceId),
+      );
+
+      const range = await session.extractRange(1, bounded.totalSteps);
+      expect(range.events.map((e) => e.type)).toEqual(bounded.events.map((e) => e.type));
+    } finally {
+      session.dispose();
+    }
+  });
 });

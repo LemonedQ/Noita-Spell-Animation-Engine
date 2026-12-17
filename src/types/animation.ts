@@ -1,4 +1,6 @@
 import type {
+  BulkTransferItem,
+  BulkTransferKind,
   CardInstance,
   CastStateSnapshot,
   CompressedTreeNode,
@@ -123,6 +125,7 @@ export type StepOpType =
   | 'init_deck'
   | 'draw_spell'
   | 'move_card'
+  | 'bulk_card_transfer'
   | 'discard_hand'
   | 'wrap_discard_to_deck'
   | 'shuffle_deck'
@@ -231,6 +234,14 @@ export interface MoveCardParams {
   isDraw?: boolean;
   duration?: number;
   highlightColor?: string;
+  easing?: EasingName;
+}
+
+export interface BulkCardTransferParams {
+  transferKind: BulkTransferKind;
+  items: BulkTransferItem[];
+  isWrap?: boolean;
+  duration?: number;
   easing?: EasingName;
 }
 

@@ -454,10 +454,18 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       { maxSteps: 600, maxCasts: 10 },
     );
 
-    const depletedEv = trace.events.find(
+    const bulkDepletedEv = trace.events.find(
+      (ev) =>
+        ev.type === 'bulk_card_transfer' &&
+        Array.isArray(ev.info.items) &&
+        (ev.info.items as Array<{ kind: string; actionId: string }>).some(
+          (item) => item.kind === 'remove_depleted' && item.actionId === 'NUKE_GIGA',
+        ),
+    );
+    const singleDepletedEv = trace.events.find(
       (ev) => ev.type === 'depleted_card_remove' && ev.info.actionId === 'NUKE_GIGA',
     );
-    expect(depletedEv).toBeDefined();
+    expect(bulkDepletedEv ?? singleDepletedEv).toBeDefined();
 
     const timeline = await buildSceneTimeline(async (ctx) => {
       await compileWandTrace(ctx, trace, { modules: ['deckFlow'], pacing: 'normal', speed: 1 });
@@ -512,12 +520,14 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       mockDraw.strokes.some((st) => st.strokeStyle === '#38bdf8' && st.globalAlpha === 1 && st.lineWidth === 2.5),
     ).toBe(true);
 
-    // 2. Non-draw move (hand -> discarded) has NO pale lavender highlight (and no stray card highlight when stack is empty)
+    // 2. Non-draw bulk move (hand -> discarded) has NO pale lavender highlight (and no stray card highlight when stack is empty)
     const discardMoveStep = steps.find(
       (s) =>
-        s.sourceEvent?.type === 'card_move' &&
-        s.sourceEvent.info.source === 'hand' &&
-        s.sourceEvent.info.dest === 'discarded',
+        (s.sourceEvent?.type === 'bulk_card_transfer' &&
+          s.sourceEvent.info.transferKind === 'hand_to_discarded') ||
+        (s.sourceEvent?.type === 'card_move' &&
+          s.sourceEvent.info.source === 'hand' &&
+          s.sourceEvent.info.dest === 'discarded'),
     );
     expect(discardMoveStep).toBeDefined();
     const mockDiscard = createMockCanvasContext();
@@ -1040,5 +1050,60 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const emptyTexts = mockEmpty.fillTexts.map((t) => t.text);
     expect(emptyTexts).not.toContain('—');
     expect(emptyTexts.some((t) => /waiting|no projectiles|empty|evaluating/i.test(t))).toBe(false);
+  });
+
+  it('animates bulk_card_transfer as a capped-duration staggered wave with exact StageState parity', async () => {
+    const spells = Array.from({ length: 10 }, () => ({ id: 'LIGHT_BULLET' }));
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 10,
+        shuffleDeckWhenEmpty: false,
+        manaMax: 1000,
+        capacity: 10,
+        spells,
+      },
+      {},
+      { maxCasts: 2, maxSteps: 500, stopOnReload: false },
+    );
+
+    const timeline = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, trace, { modules: ['deckFlow'], pacing: 'normal', speed: 1 });
+    });
+
+    const bulkDiscardStep = timeline
+      .getSteps()
+      .find(
+        (s) =>
+          s.sourceEvent?.type === 'bulk_card_transfer' &&
+          s.sourceEvent.info.transferKind === 'hand_to_discarded',
+      );
+    const bulkReloadStep = timeline
+      .getSteps()
+      .find(
+        (s) =>
+          s.sourceEvent?.type === 'bulk_card_transfer' &&
+          s.sourceEvent.info.transferKind === 'discarded_to_deck',
+      );
+    expect(bulkDiscardStep).toBeDefined();
+    expect(bulkReloadStep).toBeDefined();
+    expect(bulkDiscardStep!.durationSec).toBeLessThanOrEqual(0.55);
+    expect(bulkReloadStep!.durationSec).toBeLessThanOrEqual(0.55);
+
+    // Every step's StageState matches Lua deck/hand/discarded 1:1
+    for (const step of timeline.getSteps()) {
+      const ev = step.sourceEvent;
+      if (!ev) continue;
+      const st = timeline.getStepCompletedState(step.stepIndex);
+      expect(st.deck.map((c) => c.instanceId)).toEqual(ev.deck.map((c) => c.instanceId));
+      expect(st.hand.map((c) => c.instanceId)).toEqual(ev.hand.map((c) => c.instanceId));
+      expect(st.discarded.map((c) => c.instanceId)).toEqual(ev.discarded.map((c) => c.instanceId));
+    }
+
+    // Mid-wave check: early in bulkDiscardStep, cards have no stray highlight frames and some are still waiting vs mid-flight
+    const cfg = createDefaultRenderConfig({ modules: ['deckFlow'], locale: 'en' });
+    const mockWave = createMockCanvasContext(1280, 720);
+    renderFrame(mockWave.ctx, timeline.evaluateStepFrame(bulkDiscardStep!.stepIndex, 0.2), cfg);
+    expect(mockWave.strokes.some((st) => st.strokeStyle === '#38bdf8' || st.strokeStyle === '#f97316')).toBe(false);
+    expect(mockWave.calls.some((c) => c === 'fillRect' || c === 'fill')).toBe(true);
   });
 });

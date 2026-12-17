@@ -1,5 +1,6 @@
 import {
   opAddAlwaysCast,
+  opBulkCardTransfer,
   opMoveCard,
   opRejectCard,
   opRemoveAlwaysCast,
@@ -12,6 +13,8 @@ import {
 import { OnlineTreeCompressor } from '../sim/treeCompressor.js';
 import { getPacingStepDuration } from '../engine/stepTimeline.js';
 import type {
+  BulkTransferItem,
+  BulkTransferKind,
   CardInstance,
   CompileOptions,
   ProjectileGroup,
@@ -161,6 +164,26 @@ export function compileTraceEventToOps(
         : `Move ${actionId} (${ev.info.source} -> ${ev.info.dest})`;
       ops.push(mapCardMoveOp(ev));
       ops.push(opSetMana(ev.mana));
+      break;
+    }
+
+    case 'bulk_card_transfer': {
+      const items = Array.isArray(ev.info.items) ? (ev.info.items as BulkTransferItem[]) : [];
+      const transferKind = String(ev.info.transferKind ?? 'hand_to_discarded') as BulkTransferKind;
+      const isWrap = Boolean(ev.info.isWrap);
+      const count = items.length;
+      if (transferKind === 'hand_to_discarded') {
+        label = `Discard Hand (×${count})`;
+      } else if (transferKind === 'discarded_to_deck') {
+        label = `${isWrap ? 'Wrap' : 'Reload'} Deck (×${count})`;
+      } else if (transferKind === 'reset_discard') {
+        label = `Reset Discard (×${count})`;
+      } else {
+        label = `Skip Spells (×${count})`;
+      }
+      ops.push(opBulkCardTransfer({ transferKind, items, isWrap }));
+      ops.push(opSetMana(ev.mana));
+      durationFactor = Math.min(1.55, 1.0 + Math.max(0, count - 1) * 0.08);
       break;
     }
 

@@ -231,33 +231,206 @@ end
 -- Instrumentation state (active during stepper execution)
 local __active_tracer = nil
 
-local function action_reset_impl()
-  current_reload_time = current_reload_time - 25
+local function ensure_card_instance_id(tracer, card)
+  if card == nil then return 0 end
+  if card.__mae_instance_id == nil then
+    tracer.instance_counter = (tracer.instance_counter or 0) + 1
+    card.__mae_instance_id = tracer.instance_counter
+  end
+  return card.__mae_instance_id
+end
 
-  for _, v in ipairs(hand) do
-    table.insert(discarded, v)
+local function snapshot_zone_list(tracer, list)
+  local out = {}
+  if list == nil then return out end
+  for i = 1, #list do
+    local card = list[i]
+    ensure_card_instance_id(tracer, card)
+    out[i] = card
   end
-  for _, v in ipairs(deck) do
-    table.insert(discarded, v)
+  return out
+end
+
+local function snapshot_zones(tracer)
+  return {
+    deck = snapshot_zone_list(tracer, deck),
+    hand = snapshot_zone_list(tracer, hand),
+    discarded = snapshot_zone_list(tracer, discarded),
+  }
+end
+
+local function has_cross_zone_duplicates()
+  local seen = {}
+  local zones = { deck, hand, discarded }
+  for z = 1, 3 do
+    local list = zones[z]
+    if list ~= nil then
+      local zone_seen = {}
+      for i = 1, #list do
+        local card = list[i]
+        if card ~= nil then
+          if seen[card] ~= nil and zone_seen[card] == nil then
+            return true
+          end
+          zone_seen[card] = true
+        end
+      end
+      for card, _ in pairs(zone_seen) do
+        seen[card] = true
+      end
+    end
+  end
+  return false
+end
+
+local function reconcile_zone_diff(tracer, kind_hint)
+  if tracer == nil or tracer.reconciling or tracer.suppress_zone_watch then
+    return
+  end
+  if has_cross_zone_duplicates() then
+    return
+  end
+  local prev = tracer.committed_zones
+  if prev == nil then
+    tracer.committed_zones = snapshot_zones(tracer)
+    tracer.inserted_actions = {}
+    tracer.removed_actions = {}
+    return
   end
 
-  local hand_copy = copy_list(hand)
-  local deck_copy = copy_list(deck)
-  hand = hand_copy
-  deck = deck_copy
+  tracer.reconciling = true
 
-  while #hand > 0 do
-    table.remove(hand, 1)
-  end
-  while #deck > 0 do
-    table.remove(deck, 1)
+  local live_zone = {}
+  local live_index = {}
+  local live_lists = {
+    { name = "deck", list = deck },
+    { name = "hand", list = hand },
+    { name = "discarded", list = discarded },
+  }
+  for _, z in ipairs(live_lists) do
+    if z.list ~= nil then
+      for i = 1, #z.list do
+        local card = z.list[i]
+        if card ~= nil then
+          ensure_card_instance_id(tracer, card)
+          if live_zone[card] == nil then
+            live_zone[card] = z.name
+            live_index[card] = i - 1
+          end
+        end
+      end
+    end
   end
 
-  if force_stop_draws == false then
-    force_stop_draws = true
-    move_discarded_to_deck()
-    order_deck()
+  local items = {}
+  local move_sources = {}
+  local move_dests = {}
+  local prev_order = {
+    { name = "hand", list = prev.hand },
+    { name = "deck", list = prev.deck },
+    { name = "discarded", list = prev.discarded },
+  }
+
+  for _, z in ipairs(prev_order) do
+    for i = 1, #z.list do
+      local card = z.list[i]
+      local dst = live_zone[card]
+      local inst_id = ensure_card_instance_id(tracer, card)
+      if dst ~= nil and dst ~= z.name then
+        __raw_table_insert(items, {
+          kind = "move",
+          actionId = card.id or "",
+          instanceId = inst_id,
+          source = z.name,
+          dest = dst,
+          fromIndex = i - 1,
+          toIndex = live_index[card],
+          isWrap = (z.name == "discarded" and dst == "deck" and tracer.is_wrapping == true),
+        })
+        move_sources[z.name] = true
+        move_dests[dst] = true
+      elseif dst == nil and z.name == "hand" then
+        __raw_table_insert(items, {
+          kind = (card.permanently_attached ~= nil) and "remove_always_cast" or "remove_depleted",
+          actionId = card.id or "",
+          instanceId = inst_id,
+          source = "hand",
+          fromIndex = i - 1,
+        })
+        move_sources["hand"] = true
+      end
+    end
   end
+
+  tracer.inserted_actions = {}
+  tracer.removed_actions = {}
+  tracer.reconciling = false
+
+  if #items == 0 then
+    tracer.committed_zones = snapshot_zones(tracer)
+    return
+  end
+
+  if #items == 1 then
+    local item = items[1]
+    if item.kind == "move" then
+      local is_draw = (item.source == "deck" and item.dest == "hand")
+      local tk = nil
+      if not is_draw then
+        if item.source == "deck" and item.dest == "discarded" then
+          tk = "spell_skip"
+        elseif item.source == "hand" and item.dest == "discarded" then
+          tk = "hand_to_discarded"
+        elseif item.source == "discarded" and item.dest == "deck" then
+          tk = "discarded_to_deck"
+        end
+      end
+      tracer.emit("card_move", {
+        actionId = item.actionId,
+        instanceId = item.instanceId,
+        source = item.source,
+        dest = item.dest,
+        fromIndex = item.fromIndex + 1,
+        isWrap = item.isWrap == true,
+        isDraw = is_draw,
+        transferKind = tk,
+      })
+    elseif item.kind == "remove_always_cast" then
+      tracer.emit("always_cast_remove", {
+        actionId = item.actionId,
+        instanceId = item.instanceId,
+      })
+    else
+      tracer.emit("depleted_card_remove", {
+        actionId = item.actionId,
+        instanceId = item.instanceId,
+      })
+    end
+    return
+  end
+
+  local transfer_kind = kind_hint
+  if transfer_kind == nil then
+    local source_count = 0
+    for _, _ in pairs(move_sources) do
+      source_count = source_count + 1
+    end
+    if source_count > 1 and move_dests["discarded"] then
+      transfer_kind = "reset_discard"
+    elseif move_sources["hand"] and not move_sources["deck"] and not move_sources["discarded"] then
+      transfer_kind = "hand_to_discarded"
+    elseif move_sources["discarded"] and move_dests["deck"] and not move_sources["hand"] and not move_sources["deck"] then
+      transfer_kind = "discarded_to_deck"
+    else
+      transfer_kind = "spell_skip"
+    end
+  end
+
+  tracer.emit("bulk_card_transfer", {
+    transferKind = transfer_kind,
+    isWrap = (transfer_kind == "discarded_to_deck" and tracer.is_wrapping == true),
+    items = items,
+  })
 end
 
 function __mae_wrap_action(action, is_always_cast, force_rewrap)
@@ -265,9 +438,6 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
     return
   end
   local orig = action.original_action or action.action
-  if action.id == "RESET" then
-    orig = action_reset_impl
-  end
   action.original_action = orig
   action.__mae_wrapped = true
 
@@ -339,6 +509,8 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
 
     local args = { ... }
     local ret = action.original_action(recursion_level, iteration, table.unpack(args))
+
+    reconcile_zone_diff(tracer)
 
     tracer.emit("action_end", {
       nodeId = node_id,
@@ -438,10 +610,15 @@ order_deck = function()
   if tracer == nil then
     return __orig_order_deck()
   end
+  reconcile_zone_diff(tracer)
   for i, a in ipairs(deck) do
     a.__mae_temp_index = i
   end
+  tracer.in_order_deck = true
+  tracer.suppress_zone_watch = true
   __orig_order_deck()
+  tracer.suppress_zone_watch = false
+  tracer.in_order_deck = false
   local order = {}
   for i, a in ipairs(deck) do
     order[i] = a.__mae_temp_index
@@ -458,14 +635,11 @@ move_discarded_to_deck = function()
   if tracer == nil then
     return __orig_move_discarded_to_deck()
   end
-  for _, action in ipairs(discarded) do
-    table.insert(deck, action)
-  end
-  local disc_copy = copy_list(discarded)
-  discarded = disc_copy
-  while #discarded > 0 do
-    table.remove(discarded, 1)
-  end
+  reconcile_zone_diff(tracer)
+  tracer.pending_transfer_kind = "discarded_to_deck"
+  __orig_move_discarded_to_deck()
+  tracer.pending_transfer_kind = nil
+  reconcile_zone_diff(tracer, "discarded_to_deck")
 end
 
 move_hand_to_discarded = function()
@@ -493,33 +667,20 @@ move_hand_to_discarded = function()
       ActionUsed(action.inventoryitem_id)
       action.is_identified = true
     end
+  end
+
+  reconcile_zone_diff(tracer)
+  tracer.suppress_zone_watch = true
+  for _, action in ipairs(hand) do
     if action.uses_remaining ~= 0 or action.custom_uses_logic then
       if action.permanently_attached == nil then
-        table.insert(discarded, action)
+        __raw_table_insert(discarded, action)
       end
     end
   end
-
-  local hand_copy = copy_list(hand)
-  hand = hand_copy
-  while #hand > 0 do
-    local top = hand[1]
-    if top.permanently_attached ~= nil then
-      __raw_table_remove(hand, 1)
-      tracer.emit("always_cast_remove", {
-        actionId = top.id,
-        instanceId = top.__mae_instance_id,
-      })
-    elseif top.uses_remaining == 0 and not top.custom_uses_logic then
-      __raw_table_remove(hand, 1)
-      tracer.emit("depleted_card_remove", {
-        actionId = top.id,
-        instanceId = top.__mae_instance_id,
-      })
-    else
-      table.remove(hand, 1)
-    end
-  end
+  hand = {}
+  tracer.suppress_zone_watch = false
+  reconcile_zone_diff(tracer, "hand_to_discarded")
 end
 
 draw_shot = function(shot, instant_reload_if_empty)
@@ -648,6 +809,7 @@ draw_action = function(instant_reload_if_empty)
   if tracer == nil then
     return __orig_draw_action(instant_reload_if_empty)
   end
+  reconcile_zone_diff(tracer)
   local old_exp = tracer.current_explanation
   local old_edge = tracer.pending_shot_edge
   local prev_wrapping = tracer.is_wrapping
@@ -688,6 +850,10 @@ check_recursion = function(data, rec_)
 end
 
 -- Override engine callbacks during traced simulation
+local __g_proxy_installed = false
+local __prev_g_mt = nil
+local __zone_store = nil
+
 local function install_traced_callbacks(tracer)
   OnNotEnoughManaForAction = function()
     tracer.pending_discard_reason = "mana"
@@ -764,6 +930,7 @@ local function install_traced_callbacks(tracer)
   end
 
   StartReload = function(reload_frames)
+    reconcile_zone_diff(tracer)
     tracer.reloaded = true
     tracer.cast_reloaded = true
     tracer.cast_reload_frames = math.max(0, reload_frames or current_reload_time or 0)
@@ -772,7 +939,18 @@ local function install_traced_callbacks(tracer)
     })
   end
 
+  local function classify_move_kind(src, dst, is_draw)
+    if is_draw then return nil end
+    if src == "deck" and dst == "discarded" then return "spell_skip" end
+    if src == "hand" and dst == "discarded" then return "hand_to_discarded" end
+    if src == "discarded" and dst == "deck" then return "discarded_to_deck" end
+    return nil
+  end
+
   table.insert = function(t, item)
+    if tracer.in_order_deck or tracer.suppress_zone_watch then
+      return __raw_table_insert(t, item)
+    end
     local table_name = nil
     if t == discarded then table_name = "discarded"
     elseif t == hand then table_name = "hand"
@@ -806,6 +984,7 @@ local function install_traced_callbacks(tracer)
               fromIndex = r.index,
             })
           else
+            local is_draw = (r.table_name == "deck" and table_name == "hand")
             tracer.emit("card_move", {
               actionId = item.id,
               instanceId = item.__mae_instance_id,
@@ -813,7 +992,8 @@ local function install_traced_callbacks(tracer)
               dest = table_name,
               fromIndex = r.index,
               isWrap = tracer.is_wrapping == true,
-              isDraw = (r.table_name == "deck" and table_name == "hand"),
+              isDraw = is_draw,
+              transferKind = classify_move_kind(r.table_name, table_name, is_draw),
             })
           end
           matched = true
@@ -830,6 +1010,9 @@ local function install_traced_callbacks(tracer)
   end
 
   table.remove = function(t, index)
+    if tracer.in_order_deck or tracer.suppress_zone_watch then
+      return __raw_table_remove(t, index)
+    end
     local table_name = nil
     if t == discarded then table_name = "discarded"
     elseif t == hand then table_name = "hand"
@@ -842,6 +1025,7 @@ local function install_traced_callbacks(tracer)
         if r.action == item then
           __raw_table_remove(tracer.inserted_actions, j)
           local ret = __raw_table_remove(t, index)
+          local is_draw = (table_name == "deck" and r.table_name == "hand")
           tracer.emit("card_move", {
             actionId = item.id,
             instanceId = item.__mae_instance_id,
@@ -849,7 +1033,8 @@ local function install_traced_callbacks(tracer)
             dest = r.table_name,
             fromIndex = index,
             isWrap = tracer.is_wrapping == true,
-            isDraw = (table_name == "deck" and r.table_name == "hand"),
+            isDraw = is_draw,
+            transferKind = classify_move_kind(table_name, r.table_name, is_draw),
           })
           matched = true
           return ret
@@ -861,11 +1046,65 @@ local function install_traced_callbacks(tracer)
     end
     return __raw_table_remove(t, index)
   end
+
+  if not __g_proxy_installed then
+    __prev_g_mt = getmetatable(_G)
+    __zone_store = {
+      deck = rawget(_G, "deck"),
+      hand = rawget(_G, "hand"),
+      discarded = rawget(_G, "discarded"),
+    }
+    rawset(_G, "deck", nil)
+    rawset(_G, "hand", nil)
+    rawset(_G, "discarded", nil)
+    local prev_index = __prev_g_mt and __prev_g_mt.__index or nil
+    local prev_newindex = __prev_g_mt and __prev_g_mt.__newindex or nil
+    setmetatable(_G, {
+      __index = function(t, k)
+        if k == "deck" or k == "hand" or k == "discarded" then
+          return __zone_store[k]
+        end
+        if type(prev_index) == "function" then
+          return prev_index(t, k)
+        elseif type(prev_index) == "table" then
+          return prev_index[k]
+        end
+        return nil
+      end,
+      __newindex = function(t, k, v)
+        if k == "deck" or k == "hand" or k == "discarded" then
+          __zone_store[k] = v
+          local active = __active_tracer
+          if active ~= nil and not active.suppress_zone_watch and not active.reconciling and not has_cross_zone_duplicates() then
+            reconcile_zone_diff(active, active.pending_transfer_kind)
+          end
+          return
+        end
+        if type(prev_newindex) == "function" then
+          prev_newindex(t, k, v)
+        else
+          rawset(t, k, v)
+        end
+      end,
+    })
+    __g_proxy_installed = true
+  end
 end
 
 local function restore_callbacks()
   table.insert = __raw_table_insert
   table.remove = __raw_table_remove
+  if __g_proxy_installed then
+    setmetatable(_G, __prev_g_mt)
+    if __zone_store ~= nil then
+      rawset(_G, "deck", __zone_store.deck)
+      rawset(_G, "hand", __zone_store.hand)
+      rawset(_G, "discarded", __zone_store.discarded)
+    end
+    __g_proxy_installed = false
+    __zone_store = nil
+    __prev_g_mt = nil
+  end
 end
 
 local function build_card_instance(action_id, instance_id, uses_remaining, is_always_cast, env_cfg)
@@ -1011,6 +1250,12 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
     cast_reloaded = false,
     cast_reload_frames = 0,
     silent = false,
+    instance_counter = instance_counter,
+    committed_zones = nil,
+    reconciling = false,
+    suppress_zone_watch = false,
+    in_order_deck = false,
+    pending_transfer_kind = nil,
   }
 
   local start_cast_number = 1
@@ -1060,6 +1305,8 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
     got_projectiles = false
   end
 
+  tracer.committed_zones = snapshot_zones(tracer)
+
   local function make_checkpoint_obj(next_cast_num)
     return {
       stepIndex = tracer.step_index,
@@ -1077,6 +1324,7 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
 
   tracer.emit = function(event_type, info, extra_checkpoint)
     tracer.step_index = tracer.step_index + 1
+    tracer.committed_zones = snapshot_zones(tracer)
     if tracer.silent then
       coroutine.yield({
         stepIndex = tracer.step_index,
@@ -1107,9 +1355,6 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
   end
 
   local co = coroutine.create(function()
-    __active_tracer = tracer
-    install_traced_callbacks(tracer)
-
     local cast_limit = max_casts
     local cast_num = start_cast_number
 
@@ -1154,14 +1399,14 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
       playing_permanent_card = true
       tracer.current_explanation = "always_cast"
       for _, ac in ipairs(always_casts) do
-        instance_counter = instance_counter + 1
+        tracer.instance_counter = tracer.instance_counter + 1
         local ac_clone = {}
         clone_action(ac, ac_clone)
         ac_clone.original_action = ac.original_action
         ac_clone.permanently_attached = true
         ac_clone.uses_remaining = -1
         ac_clone.sprite = ac.sprite
-        ac_clone.__mae_instance_id = instance_counter
+        ac_clone.__mae_instance_id = tracer.instance_counter
         __mae_wrap_action(ac_clone, true)
         handle_mana_addition(ac_clone)
         ac_play_actions(ac_clone)
@@ -1171,6 +1416,7 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
       tracer.shot_type = "root"
       _draw_actions_for_shot(false)
       _handle_reload()
+      reconcile_zone_diff(tracer)
 
       -- Replenish mana between casts over max(cast_delay, reload_time) + nextCastDelay frames
       local cast_delay_frames = math.max(0, c.fire_rate_wait or 0)
@@ -1266,11 +1512,13 @@ function __mae_next_step(stepper_id, lightweight)
     return nil
   end
   entry.tracer.silent = lightweight == true
+  __active_tracer = entry.tracer
+  install_traced_callbacks(entry.tracer)
   local ok, val = coroutine.resume(entry.co)
+  restore_callbacks()
+  __active_tracer = nil
   entry.tracer.silent = false
   if not ok then
-    restore_callbacks()
-    __active_tracer = nil
     __mae_steppers[stepper_id] = nil
     error("Lua stepper error: " .. tostring(val))
   end

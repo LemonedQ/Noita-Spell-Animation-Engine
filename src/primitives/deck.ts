@@ -1,4 +1,5 @@
 import type {
+  BulkCardTransferParams,
   CardInstance,
   DrawSpellParams,
   MoveCardParams,
@@ -61,6 +62,18 @@ export function opMoveCard(params: MoveCardParams): StepAnimationOp {
     },
     easing: params.easing ?? 'easeOutCubic',
     highlightColor: params.highlightColor,
+  };
+}
+
+export function opBulkCardTransfer(params: BulkCardTransferParams): StepAnimationOp {
+  return {
+    type: 'bulk_card_transfer',
+    payload: {
+      transferKind: params.transferKind,
+      items: params.items,
+      isWrap: params.isWrap ?? false,
+    },
+    easing: params.easing ?? 'easeOutCubic',
   };
 }
 
