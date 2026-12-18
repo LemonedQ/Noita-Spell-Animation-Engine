@@ -60,6 +60,8 @@ export function opMoveCard(params: MoveCardParams): StepAnimationOp {
       instanceId: params.instanceId,
       isWrap: params.isWrap ?? false,
       isDraw: params.isDraw ?? (params.fromZone === 'deck' && params.toZone === 'hand'),
+      spotlightDraw: params.spotlightDraw ?? false,
+      spotlightTransfer: params.spotlightTransfer ?? false,
     },
     easing: params.easing ?? 'easeOutCubic',
     highlightColor: params.highlightColor,
@@ -73,6 +75,7 @@ export function opBulkCardTransfer(params: BulkCardTransferParams): StepAnimatio
       transferKind: params.transferKind,
       items: params.items,
       isWrap: params.isWrap ?? false,
+      spotlightTransfer: params.spotlightTransfer ?? false,
     },
     easing: params.easing ?? 'easeOutCubic',
   };

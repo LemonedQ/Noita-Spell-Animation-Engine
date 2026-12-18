@@ -1,6 +1,7 @@
 import {
   formatActMicroOp,
   formatDrawMicroOp,
+  formatExitSpotlightLog,
   formatExtraMicroOp,
   formatProjectileLog,
   formatStatMicroOp,
@@ -19,6 +20,7 @@ import {
   opSpotlightLog,
   opTriggerReload,
   opUpdateCastState,
+  opWait,
 } from '../primitives/index.js';
 import { OnlineTreeCompressor, resolveSpotlightActionSteps } from '../sim/treeCompressor.js';
 import { getPacingStepDuration } from '../engine/stepTimeline.js';
@@ -515,6 +517,16 @@ export async function compileWandTrace(
     trace.compressedTrees,
     options.spotlightNodes,
   );
+  const spotlightRowIdSet = new Set<string>();
+  for (const trigger of spotlightTriggers.values()) {
+    spotlightRowIdSet.add(trigger.resolvedRowId);
+  }
+  for (const ev of trace.events) {
+    if (spotlightTriggers.has(ev.stepIndex) && ev.compressedRowId) {
+      spotlightRowIdSet.add(ev.compressedRowId);
+    }
+  }
+  ctx.stage.setSpotlightRowIds([...spotlightRowIdSet]);
 
   interface CompilerLitChild {
     nodeId?: string;
@@ -528,6 +540,7 @@ export async function compileWandTrace(
     actionId: string;
     stackDepth: number;
     litChildren: CompilerLitChild[];
+    pendingActChild?: { instanceId?: number; actionId: string };
   }
   const evalStack: Array<{ nodeId: string; instanceId?: number; actionId: string }> = [];
   const activeSpotlights: CompilerSpotlightFrame[] = [];
@@ -623,8 +636,17 @@ export async function compileWandTrace(
             opSpotlightLog(entry),
           ];
           if (mop.targetInstanceId !== undefined) {
-            subOps.push(opSpotlightIlluminateChild({ addInstanceId: mop.targetInstanceId }));
+            subOps.push(
+              opSpotlightIlluminateChild({
+                addInstanceId: mop.targetInstanceId,
+                setActiveChild: { instanceId: mop.targetInstanceId },
+              }),
+            );
             topSpot.litChildren.push({ instanceId: mop.targetInstanceId });
+            topSpot.pendingActChild = {
+              instanceId: mop.targetInstanceId,
+              actionId: mop.targetActionId,
+            };
           }
           pendingClearOps = [];
           await ctx.emitRawStep(`Spotlight: ${entry.textEn}`, subOps, subStepDur);
@@ -665,6 +687,7 @@ export async function compileWandTrace(
               instanceId: item.instanceId,
               isWrap: Boolean(item.isWrap || isBulkWrap),
               isDraw: false,
+              spotlightTransfer: true,
             }),
           );
         } else if (item.kind === 'remove_always_cast') {
@@ -687,6 +710,21 @@ export async function compileWandTrace(
       continue;
     }
 
+    if (
+      ev.type === 'action_end' &&
+      topSpot &&
+      String(ev.info.nodeId ?? '') === topSpot.nodeId
+    ) {
+      const exitEntry = formatExitSpotlightLog();
+      const exitLogOps: StepAnimationOp[] = [...pendingClearOps, opSpotlightLog(exitEntry)];
+      pendingClearOps = [];
+      await ctx.emitRawStep(
+        'Spotlight: ■ Exit',
+        exitLogOps,
+        Math.max(baseDur, subStepDur * 1.25),
+      );
+    }
+
     const { label, ops, durationFactor, fixedDurationSec } = compileTraceEventToOps(
       ev,
       compressor,
@@ -707,17 +745,54 @@ export async function compileWandTrace(
       ops.push(opSpotlightLog(formatProjectileLog(entityFilename, trigType, trigFrames)));
     }
 
-    if (
-      ev.type === 'card_move' &&
-      ev.info.isDraw === true &&
-      topSpot &&
-      evalStack.length === topSpot.stackDepth
-    ) {
-      const drawnId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
-      if (drawnId !== undefined) {
-        ops.push(opSpotlightIlluminateChild({ addInstanceId: drawnId }));
-        topSpot.litChildren.push({ instanceId: drawnId });
+    if (ev.type === 'card_move' && topSpot && evalStack.length === topSpot.stackDepth) {
+      if (ev.info.isDraw === true) {
+        for (const op of ops) {
+          if (op.type === 'move_card') {
+            op.payload.spotlightDraw = true;
+          }
+        }
+        const drawnId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+        if (drawnId !== undefined) {
+          ops.push(opSpotlightIlluminateChild({ addInstanceId: drawnId }));
+          topSpot.litChildren.push({ instanceId: drawnId });
+        }
+      } else {
+        for (const op of ops) {
+          if (op.type === 'move_card') {
+            op.payload.spotlightTransfer = true;
+          }
+        }
       }
+    }
+
+    if (ev.type === 'bulk_card_transfer' && topSpot && evalStack.length === topSpot.stackDepth) {
+      for (const op of ops) {
+        if (op.type === 'bulk_card_transfer') {
+          op.payload.spotlightTransfer = true;
+        }
+      }
+    }
+
+    if (
+      ev.type === 'recursion_limit' &&
+      topSpot &&
+      evalStack.length === topSpot.stackDepth &&
+      topSpot.pendingActChild
+    ) {
+      const pending = topSpot.pendingActChild;
+      topSpot.pendingActChild = undefined;
+      if (pending.instanceId !== undefined) {
+        topSpot.litChildren = topSpot.litChildren.filter(
+          (c) => !(c.instanceId === pending.instanceId && !c.nodeId),
+        );
+      }
+      ops.push(
+        opSpotlightIlluminateChild({
+          removeInstanceId: pending.instanceId,
+          setActiveChild: null,
+        }),
+      );
     }
 
     if (
@@ -732,6 +807,7 @@ export async function compileWandTrace(
       }
     }
 
+    let enteredSpotlightThisEvent = false;
     if (ev.type === 'action_start') {
       const nodeId = String(ev.info.nodeId ?? '');
       const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
@@ -740,20 +816,34 @@ export async function compileWandTrace(
       evalStack.push({ nodeId, instanceId, actionId });
 
       if (topSpot && parentId === topSpot.nodeId) {
+        topSpot.pendingActChild = undefined;
         const existingPending = topSpot.litChildren.find(
           (c) => !c.nodeId && instanceId !== undefined && c.instanceId === instanceId,
         );
         if (existingPending) {
           existingPending.nodeId = nodeId;
-          ops.push(opSpotlightIlluminateChild({ addNodeId: nodeId, addInstanceId: instanceId }));
+          ops.push(
+            opSpotlightIlluminateChild({
+              addNodeId: nodeId,
+              addInstanceId: instanceId,
+              setActiveChild: { nodeId, instanceId },
+            }),
+          );
         } else {
           topSpot.litChildren.push({ nodeId, instanceId });
-          ops.push(opSpotlightIlluminateChild({ addNodeId: nodeId, addInstanceId: instanceId }));
+          ops.push(
+            opSpotlightIlluminateChild({
+              addNodeId: nodeId,
+              addInstanceId: instanceId,
+              setActiveChild: { nodeId, instanceId },
+            }),
+          );
         }
       }
 
       const spotTrigger = spotlightTriggers.get(ev.stepIndex);
       if (spotTrigger) {
+        enteredSpotlightThisEvent = true;
         const liveRowId = ev.compressedRowId ?? spotTrigger.resolvedRowId;
         ops.push(
           opEnterSpotlight({
@@ -802,6 +892,7 @@ export async function compileWandTrace(
               opSpotlightIlluminateChild({
                 removeNodeId: nodeId,
                 removeInstanceId: removed.instanceId ?? instanceId,
+                setActiveChild: null,
               }),
             );
           }
@@ -814,6 +905,7 @@ export async function compileWandTrace(
             opSpotlightIlluminateChild({
               removeNodeId: nodeId,
               removeInstanceId: removed.instanceId ?? instanceId,
+              setActiveChild: null,
             }),
           );
         }
@@ -831,6 +923,10 @@ export async function compileWandTrace(
         ? fixedDurationSec / Math.max(0.1, options.speed ?? 1.0)
         : Math.max(0.05, baseDur * durationFactor);
     await ctx.emitRawStep(label, ops, stepDur, ev);
+
+    if (enteredSpotlightThisEvent) {
+      await ctx.emitRawStep('Spotlight: Hold', [opWait()], subStepDur);
+    }
 
     if (options.hooks?.afterEvent) {
       await options.hooks.afterEvent(ev);

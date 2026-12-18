@@ -37,20 +37,22 @@ function createMockCanvasContext(width = 1280, height = 720): {
   calls: string[];
   fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }>;
   fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string; globalAlpha: number }>;
-  strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }>;
+  strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; lineDash: number[]; x?: number; y?: number; w?: number; h?: number }>;
   drawImages: Array<{ globalAlpha: number; dx: number; dy: number }>;
 } {
   const calls: string[] = [];
   const fills: Array<{ kind: 'fill' | 'fillRect'; fillStyle: string; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }> = [];
   const fillTexts: Array<{ text: string; x: number; y: number; fillStyle: string; globalAlpha: number }> = [];
-  const strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; x?: number; y?: number; w?: number; h?: number }> = [];
+  const strokes: Array<{ strokeStyle: string; lineWidth: number; globalAlpha: number; lineDash: number[]; x?: number; y?: number; w?: number; h?: number }> = [];
   const drawImages: Array<{ globalAlpha: number; dx: number; dy: number }> = [];
   let lastRect: { x: number; y: number; w: number; h: number } | undefined;
+  let currentDash: number[] = [];
   const stateStack: Array<{
     fillStyle: string;
     strokeStyle: string;
     lineWidth: number;
     globalAlpha: number;
+    lineDash: number[];
   }> = [];
   const ctx: MaeCanvasContext = {
     canvas: { width, height },
@@ -62,7 +64,9 @@ function createMockCanvasContext(width = 1280, height = 720): {
     textBaseline: 'top',
     globalAlpha: 1,
     imageSmoothingEnabled: true,
-    setLineDash: () => {},
+    setLineDash: (segments: number[]) => {
+      currentDash = [...segments];
+    },
     save: () => {
       calls.push('save');
       stateStack.push({
@@ -70,6 +74,7 @@ function createMockCanvasContext(width = 1280, height = 720): {
         strokeStyle: String(ctx.strokeStyle),
         lineWidth: ctx.lineWidth,
         globalAlpha: ctx.globalAlpha,
+        lineDash: [...currentDash],
       });
     },
     restore: () => {
@@ -80,6 +85,7 @@ function createMockCanvasContext(width = 1280, height = 720): {
         ctx.strokeStyle = prev.strokeStyle;
         ctx.lineWidth = prev.lineWidth;
         ctx.globalAlpha = prev.globalAlpha;
+        currentDash = [...prev.lineDash];
       }
     },
     translate: () => {},
@@ -108,6 +114,7 @@ function createMockCanvasContext(width = 1280, height = 720): {
         strokeStyle: String(ctx.strokeStyle),
         lineWidth: ctx.lineWidth,
         globalAlpha: ctx.globalAlpha,
+        lineDash: [...currentDash],
         ...lastRect,
       });
     },
@@ -1455,11 +1462,11 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       computeEvalTreeAnchorScrollY(postRowsMove, moveSample.postState.evalTreeScrollAnchor, viewportH, rowHeight),
     );
 
-    // 3. Declarative treeFocusCues: exact step focus without adding steps, scroll stays frozen while new nodes grow, and null resumes reveal
+    // 3. Declarative treeFocusCues: exact step focus without freezing scroll, keeping only active row sticky at viewport top when scrolled past, and null clears sticky row
     const actionStarts = defaultSteps.filter((s) => s.sourceEvent?.type === 'action_start');
     expect(actionStarts.length).toBeGreaterThanOrEqual(14);
-    const focusStep = actionStarts[6].sourceEvent!.stepIndex; // ~8 rows exist
-    const clearStep = actionStarts[12].sourceEvent!.stepIndex; // several new nodes appeared in between
+    const focusStep = actionStarts[6].sourceEvent!.stepIndex;
+    const clearStep = actionStarts[12].sourceEvent!.stepIndex;
     const afterClearStep = actionStarts[14].sourceEvent!.stepIndex;
 
     const cueTl = await buildSceneTimeline(async (ctx) => {
@@ -1485,14 +1492,13 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       viewportH,
       rowHeight,
     );
-    expect(focusedScroll).toBeGreaterThan(0);
 
     // Rendering the focused step draws the blue row highlight
     const mockFocused = createMockCanvasContext(480, 180);
     renderFrame(mockFocused.ctx, cueTl.evaluateStepFrame(focusStep, 1), cfgSmall);
     expect(mockFocused.fills.some((f) => f.fillStyle === 'rgba(56, 189, 248, 0.24)')).toBe(true);
 
-    // While highlighted, subsequent new nodes cause 0px scroll movement (even with growing tree below r6)
+    // While focused, subsequent new nodes STILL scroll the tree downward and pin only the focused node sticky at top (inner.y)
     const midHoldStep = actionStarts[10].sourceEvent!.stepIndex;
     const heldState = cueTl.getStepCompletedState(midHoldStep);
     expect(heldState.activeTreeRowId).toBe('r6');
@@ -1505,9 +1511,28 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       viewportH,
       rowHeight,
     );
-    expect(heldScroll).toBe(focusedScroll);
+    expect(heldScroll).toBeGreaterThan(focusedScroll);
 
-    // Clearing via target: null removes highlight without jumping scroll immediately
+    const evalSmallInnerTop = computeModuleLayouts(480, 180, ['evalTree']).evalTree!.y + 36;
+    const mockSticky = createMockCanvasContext(480, 180);
+    renderFrame(mockSticky.ctx, cueTl.evaluateStepFrame(midHoldStep, 1), cfgSmall);
+    expect(
+      mockSticky.fills.some(
+        (f) => f.fillStyle === '#0e131f' && Math.round(f.y ?? -1) === Math.round(evalSmallInnerTop),
+      ),
+    ).toBe(true);
+    expect(
+      mockSticky.fills.some(
+        (f) => f.fillStyle === 'rgba(56, 189, 248, 0.24)' && Math.abs((f.y ?? -999) - evalSmallInnerTop) <= 2,
+      ),
+    ).toBe(true);
+    expect(
+      mockSticky.fills.some(
+        (f) => f.fillStyle === 'rgba(148, 163, 184, 0.38)' && Math.round(f.y ?? -1) === Math.round(evalSmallInnerTop + rowHeight - 1),
+      ),
+    ).toBe(true);
+
+    // Clearing via target: null removes sticky row & highlight without jumping scroll
     const clearedState = cueTl.getStepCompletedState(clearStep);
     expect(clearedState.activeTreeRowId).toBeNull();
     const clearedScroll = computeEvalTreeAnchorScrollY(
@@ -1516,9 +1541,14 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
       viewportH,
       rowHeight,
     );
-    expect(clearedScroll).toBe(focusedScroll);
+    expect(clearedScroll).toBeGreaterThanOrEqual(heldScroll);
 
-    // New node arriving after clearing resumes overflow reveal scrolling
+    const mockCleared = createMockCanvasContext(480, 180);
+    renderFrame(mockCleared.ctx, cueTl.evaluateStepFrame(clearStep, 1), cfgSmall);
+    expect(mockCleared.fills.some((f) => f.fillStyle === 'rgba(56, 189, 248, 0.24)')).toBe(false);
+    expect(mockCleared.fills.some((f) => f.fillStyle === 'rgba(148, 163, 184, 0.38)')).toBe(false);
+
+    // New node arriving after clearing continues overflow reveal scrolling
     const resumedState = cueTl.getStepCompletedState(afterClearStep);
     expect(resumedState.activeTreeRowId).toBeNull();
     const resumedScroll = computeEvalTreeAnchorScrollY(
@@ -2062,6 +2092,14 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(exitHeavyIdx).toBeGreaterThan(enterHeavyIdx);
     expect(exitTriggerIdx).toBeGreaterThan(exitHeavyIdx);
 
+    // Inserted pause step immediately after enter_spotlight, and inserted red ■ Exit step immediately before exit_spotlight
+    expect(steps[enterTriggerIdx + 1]?.label).toBe('Spotlight: Hold');
+    expect(steps[enterTriggerIdx + 1]?.ops[0]?.type).toBe('wait');
+    expect(steps[enterHeavyIdx + 1]?.label).toBe('Spotlight: Hold');
+    expect(steps[exitHeavyIdx - 1]?.label).toBe('Spotlight: ■ Exit');
+    expect(steps[exitHeavyIdx - 1]?.ops.some((op) => op.type === 'spotlight_log')).toBe(true);
+    expect(steps[exitTriggerIdx - 1]?.label).toBe('Spotlight: ■ Exit');
+
     // Auto EvalTree focus on enter, nested switch, restore outer, and clear on outermost exit
     const stateAfterTriggerEnter = spotTl.getStepCompletedState(enterTriggerIdx + 1);
     expect(stateAfterTriggerEnter.spotlightStack.length).toBe(1);
@@ -2073,11 +2111,15 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const stateBeforeDamage = spotTl.getStepCompletedState(enterHeavyIdx);
     expect(stateBeforeDamage.spotlightStack[0].litChildInstanceIds.length).toBeGreaterThanOrEqual(1);
 
-    // Nested HEAVY_SHOT pauses outer LIGHT_BULLET_TRIGGER and switches EvalTree focus
+    // Nested HEAVY_SHOT pauses outer LIGHT_BULLET_TRIGGER, switches EvalTree focus, and appends ■ Exit before popping
     const stateInHeavy = spotTl.getStepCompletedState(exitHeavyIdx);
     expect(stateInHeavy.spotlightStack.length).toBe(2);
     expect(stateInHeavy.spotlightStack[1].actionId).toBe('HEAVY_SHOT');
-    expect(stateInHeavy.spotlightStack[1].entries.length).toBeGreaterThanOrEqual(4); // triggers 4+ line scroll
+    expect(stateInHeavy.spotlightStack[1].entries.length).toBeGreaterThanOrEqual(5); // triggers 4+ line scroll + Exit
+    const exitLogEntry = stateInHeavy.spotlightStack[1].entries.at(-1);
+    expect(exitLogEntry?.category).toBe('exit');
+    expect(exitLogEntry?.textEn).toBe('■ Exit');
+    expect(exitLogEntry?.accentColor).toBe('#f87171');
     expect(stateInHeavy.activeTreeRowId).toBe(stateInHeavy.spotlightStack[1].rowId);
 
     // Exiting HEAVY_SHOT restores outer LIGHT_BULLET_TRIGGER with its previous entries preserved
@@ -2092,7 +2134,23 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(stateAfterTriggerExit.spotlightStack.length).toBe(0);
     expect(stateAfterTriggerExit.activeTreeRowId).toBeNull();
 
-    // Render mid-transition & scrolling frames cleanly to both mock canvas and real PNG buffer
+    // 1. EvalTree spotlight target badge (⊙): compact white-bg pill matches edge badge height (14px) in animated EvalTree, NEVER in full tree export
+    const cfgTreeSpot = createDefaultRenderConfig({ width: 1280, height: 720, modules: ['evalTree'] });
+    const mockEnterTree = createMockCanvasContext(1280, 720);
+    const enterTreeSample = spotTl.evaluateStepFrame(enterTriggerIdx + 1, 1);
+    renderFrame(
+      mockEnterTree.ctx,
+      { ...enterTreeSample, postState: { ...enterTreeSample.postState, visibleModules: ['evalTree'] } },
+      cfgTreeSpot,
+    );
+    expect(mockEnterTree.fills.some((f) => f.fillStyle === '#ffffff' && (f.w ?? 0) === 14 && (f.h ?? 0) === 14)).toBe(true);
+
+    const treeExportMetrics = measureCompressedTreeCanvas(trace.compressedTrees);
+    const mockExportTree = createMockCanvasContext(treeExportMetrics.width, treeExportMetrics.height);
+    renderFullCompressedTree(mockExportTree.ctx, trace.compressedTrees, { locale: 'en' });
+    expect(mockExportTree.fills.some((f) => f.fillStyle === '#ffffff' && (f.w ?? 0) >= 12 && (f.h ?? 0) <= 24)).toBe(false);
+
+    // 2. Render mid-transition & scrolling frames cleanly to both mock canvas and real PNG buffer
     const cfg = createDefaultRenderConfig({
       width: 1280,
       height: 720,
@@ -2102,9 +2160,159 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const mockCtx = createMockCanvasContext(1280, 720);
     renderFrame(mockCtx.ctx, scrollMidSample, cfg);
     expect(mockCtx.fillTexts.some((t) => t.text === 'HEAVY_SHOT')).toBe(true);
+    // White Spotlight borders & no 'SPOT'/'聚焦' text
+    expect(mockCtx.fillTexts.some((t) => t.text === 'SPOT' || t.text === '聚焦')).toBe(false);
+    expect(mockCtx.strokes.some((st) => st.strokeStyle === '#ffffff' && st.lineDash.length === 0)).toBe(true);
+
+    // Different-card Spotlight transition smoothly slides a single white card frame and morphs one info box
+    const switchSample = spotTl.evaluateStepFrame(enterHeavyIdx + 1, 0.5);
+    const mockSwitchDeck = createMockCanvasContext(1280, 720);
+    renderFrame(
+      mockSwitchDeck.ctx,
+      { ...switchSample, postState: { ...switchSample.postState, visibleModules: ['deckFlow'] } },
+      createDefaultRenderConfig({ modules: ['deckFlow'] }),
+    );
+    const switchCardFrames = mockSwitchDeck.strokes.filter(
+      (st) => st.strokeStyle === '#ffffff' && st.lineDash.length === 0 && st.lineWidth === 2.5 && (st.w ?? 0) <= 70,
+    );
+    expect(switchCardFrames.length).toBe(1);
+
+    // Bright orange cursor gliding mid-step during Spotlight stays dimmed (< 0.5 alpha, Bug 8 fix)
+    const brightOrangeDuringSpot = mockSwitchDeck.strokes.filter(
+      (st) => st.strokeStyle === '#f97316' && st.lineWidth === 2.5,
+    );
+    expect(brightOrangeDuringSpot.length).toBeGreaterThanOrEqual(1);
+    expect(brightOrangeDuringSpot.every((st) => st.globalAlpha < 0.5)).toBe(true);
+
+    // Spotlight draw step during LIGHT_BULLET_TRIGGER draws full-brightness blue dashed frame in DeckFlow
+    const spotDrawStep = steps.find(
+      (s) => s.ops.some((op) => op.type === 'move_card' && op.payload.spotlightDraw === true),
+    );
+    expect(spotDrawStep).toBeDefined();
+    const mockSpotDraw = createMockCanvasContext(1280, 720);
+    const spotDrawSample = spotTl.evaluateStepFrame(spotDrawStep!.stepIndex, 0.5);
+    renderFrame(
+      mockSpotDraw.ctx,
+      { ...spotDrawSample, postState: { ...spotDrawSample.postState, visibleModules: ['deckFlow'] } },
+      createDefaultRenderConfig({ modules: ['deckFlow'] }),
+    );
+    expect(
+      mockSpotDraw.strokes.some(
+        (st) => st.strokeStyle === '#38bdf8' && st.lineDash.length > 0 && st.globalAlpha === 1,
+      ),
+    ).toBe(true);
+
+    // Eval Stack renders ALL spotlightStack members (outer paused + inner active) in full-brightness solid white,
+    // and when LIGHT_BULLET_TRIGGER runs DAMAGE (non-spotlighted direct child) before HEAVY_SHOT enters, DAMAGE gets white dashed frame!
+    const damageEvalStep = steps.find(
+      (s) =>
+        s.stepIndex > enterTriggerIdx &&
+        s.stepIndex < enterHeavyIdx &&
+        s.ops.some((op) => op.type === 'push_active_action' && op.payload.actionId === 'DAMAGE'),
+    );
+    expect(damageEvalStep).toBeDefined();
+    const mockEvalStackChild = createMockCanvasContext(1280, 720);
+    const damageSample = spotTl.evaluateStepFrame(damageEvalStep!.stepIndex + 1, 1);
+    renderFrame(
+      mockEvalStackChild.ctx,
+      { ...damageSample, postState: { ...damageSample.postState, visibleModules: ['evalStack', 'deckFlow'] } },
+      createDefaultRenderConfig({ modules: ['evalStack', 'deckFlow'] }),
+    );
+    // Solid white frame for LIGHT_BULLET_TRIGGER + dashed white frame for direct child DAMAGE
+    expect(
+      mockEvalStackChild.strokes.some(
+        (st) => st.strokeStyle === '#ffffff' && st.lineDash.length === 0 && st.globalAlpha === 1,
+      ),
+    ).toBe(true);
+    expect(
+      mockEvalStackChild.strokes.some(
+        (st) => st.strokeStyle === '#ffffff' && st.lineDash.length > 0 && st.globalAlpha === 1,
+      ),
+    ).toBe(true);
 
     const pngBuf = renderSampleToPngBuffer(scrollMidSample, cfg);
     expect(pngBuf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    // Same-spell re-spotlight shake & ACT dashed execution frame check via wand3_divide3 nested DUPLICATE (r5 -> r25)
+    const dupTrace = await simulateWand(
+      {
+        actionsPerRound: 26,
+        shuffleDeckWhenEmpty: false,
+        castDelay: 10,
+        reloadTime: 20,
+        manaMax: 10000,
+        capacity: 10,
+        spells: [
+          { id: 'ADD_TRIGGER' },
+          { id: 'CHAINSAW' },
+          { id: 'DRAW_EAT' },
+          { id: 'DIVIDE_3' },
+          { id: 'DIVIDE_3' },
+          { id: 'DUPLICATE' },
+          { id: 'LIGHT_BULLET' },
+          { id: 'DIVIDE_3' },
+          { id: 'DIVIDE_3' },
+          { id: 'DAMAGE' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 500 },
+    );
+    const dupTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, dupTrace, {
+        modules: ['deckFlow', 'evalTree', 'evalStack'],
+        spotlightNodes: [
+          { target: 'r5', mode: 'all' },
+          { target: 'r25', mode: 'all' },
+        ],
+      });
+    });
+    const r25Enter = dupTl.getSteps().find((s) =>
+      s.ops.some((op) => op.type === 'enter_spotlight' && op.payload.rowId === 'r25'),
+    );
+    expect(r25Enter).toBeDefined();
+    const deckCfgOnly = createDefaultRenderConfig({ modules: ['deckFlow'] });
+    const mockShake0 = createMockCanvasContext(1280, 720);
+    const mockShake1 = createMockCanvasContext(1280, 720);
+    renderFrame(mockShake0.ctx, dupTl.evaluateStepFrame(r25Enter!.stepIndex, 0), deckCfgOnly);
+    renderFrame(mockShake1.ctx, dupTl.evaluateStepFrame(r25Enter!.stepIndex, 0.05), deckCfgOnly);
+    const boxXAt0 = mockShake0.strokes.find((st) => st.strokeStyle === '#ffffff' && (st.w ?? 0) >= 150)?.x;
+    const boxXAtShake = mockShake1.strokes.find((st) => st.strokeStyle === '#ffffff' && (st.w ?? 0) >= 150)?.x;
+    expect(boxXAt0).toBeDefined();
+    expect(boxXAtShake).toBeDefined();
+    expect(Math.abs(boxXAtShake! - boxXAt0!)).toBeGreaterThanOrEqual(8);
+
+    // Highest Z-order red rejection frame inside Spotlighted parent
+    const rejTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 5,
+        spells: [
+          { id: 'BURST_2' },
+          { id: 'CHAINSAW' },
+          { id: 'NUKE' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 100 },
+    );
+    const rejTl = await buildSceneTimeline(async (ctx) => {
+      await compileWandTrace(ctx, rejTrace, {
+        modules: ['deckFlow'],
+        spotlightNodes: [{ target: '@1/BURST_2', mode: 'once' }],
+      });
+    });
+    const rejStep = rejTl.getSteps().find((s) => s.ops.some((op) => op.type === 'reject_card'));
+    expect(rejStep).toBeDefined();
+    const mockRej = createMockCanvasContext(1280, 720);
+    renderFrame(mockRej.ctx, rejTl.evaluateStepFrame(rejStep!.stepIndex, 0.5), deckCfgOnly);
+    const cardStrokeColors = mockRej.strokes
+      .filter((st) => st.lineWidth === 2.5 && (st.w ?? 0) >= 40 && (st.w ?? 0) <= 70)
+      .map((st) => st.strokeStyle);
+    const whiteIdx = cardStrokeColors.lastIndexOf('#ffffff');
+    const redIdx = cardStrokeColors.lastIndexOf('#f87171');
+    expect(whiteIdx).toBeGreaterThanOrEqual(0);
+    expect(redIdx).toBeGreaterThan(whiteIdx);
 
     // 2. Spotlight uncompresses multi-card skips for ADD_TRIGGER, but keeps RESET compressed
     const bulkWandTrace = await simulateWand(
@@ -2134,20 +2342,53 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     const addTrigSingleMoves = addTrigTl.getSteps().filter((s) =>
       s.ops.some((op) => op.type === 'move_card' && op.payload.fromZone === 'deck' && op.payload.toZone === 'discarded'),
     );
-    // ADD_TRIGGER skipped DAMAGE, DAMAGE, LIGHT_BULLET -> 3 individual move_card steps!
+    // ADD_TRIGGER skipped DAMAGE, DAMAGE, LIGHT_BULLET -> 3 individual move_card steps with gray dashed Spotlight transfer frames!
     expect(addTrigSingleMoves.length).toBe(3);
+    expect(addTrigSingleMoves.every((s) => s.ops.some((op) => op.type === 'move_card' && op.payload.spotlightTransfer === true))).toBe(true);
+
+    const mockAddTrigTransfer = createMockCanvasContext(1280, 720);
+    renderFrame(
+      mockAddTrigTransfer.ctx,
+      addTrigTl.evaluateStepFrame(addTrigSingleMoves[0].stepIndex, 0.5),
+      deckCfgOnly,
+    );
+    const addTrigCardColors = mockAddTrigTransfer.strokes
+      .filter((st) => st.lineWidth === 2.5 && (st.w ?? 0) >= 40 && (st.w ?? 0) <= 70)
+      .map((st) => st.strokeStyle);
+    const addTrigWhiteIdx = addTrigCardColors.indexOf('#ffffff');
+    const addTrigGrayIdx = addTrigCardColors.indexOf('#9ca3af');
+    expect(addTrigWhiteIdx).toBeGreaterThanOrEqual(0);
+    expect(addTrigGrayIdx).toBeGreaterThan(addTrigWhiteIdx);
+    expect(
+      mockAddTrigTransfer.strokes.some(
+        (st) => st.strokeStyle === '#9ca3af' && st.lineDash.length > 0 && st.globalAlpha === 1,
+      ),
+    ).toBe(true);
 
     const resetSpotTl = await buildSceneTimeline(
       async (ctx) => {
         await compileWandTrace(ctx, bulkWandTrace, {
-          spotlightNodes: [{ target: '@1/RESET', mode: 'once' }],
+          spotlightNodes: [{ target: '**/RESET', mode: 'once' }],
         });
       },
     );
     const resetBulkSteps = resetSpotTl.getSteps().filter((s) =>
-      s.ops.some((op) => op.type === 'bulk_card_transfer'),
+      s.ops.some(
+        (op) => op.type === 'bulk_card_transfer' && op.payload.spotlightTransfer === true,
+      ),
     );
-    // RESET remains compressed even under Spotlight!
+    // RESET remains compressed AND draws gray dashed Spotlight transfer frames on moving cards!
     expect(resetBulkSteps.length).toBeGreaterThanOrEqual(1);
+    const mockResetTransfer = createMockCanvasContext(1280, 720);
+    renderFrame(
+      mockResetTransfer.ctx,
+      resetSpotTl.evaluateStepFrame(resetBulkSteps[0].stepIndex, 0.5),
+      deckCfgOnly,
+    );
+    expect(
+      mockResetTransfer.strokes.some(
+        (st) => st.strokeStyle === '#9ca3af' && st.lineDash.length > 0 && st.globalAlpha > 0.5,
+      ),
+    ).toBe(true);
   });
 });

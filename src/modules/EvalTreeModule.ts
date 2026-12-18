@@ -17,6 +17,7 @@ import {
   drawCrispPixelIcon,
   drawModulePanel,
   drawSharpRect,
+  drawSpotlightTargetIcon,
   getFont,
   getMonoFont,
   localizeLabel,
@@ -234,6 +235,7 @@ function resolveRowSpellInfo(
   locale: Locale,
   catalogMap?: Map<string, SpellDefinition>,
   translations?: TranslationStore,
+  fallbackSprites?: ReadonlyMap<string, string>,
 ): { label: string; sprite: string } {
   const def = catalogMap?.get(actionId);
   if (def) {
@@ -245,8 +247,22 @@ function resolveRowSpellInfo(
   const label = translations ? translations.resolveSpellName(actionId, '', locale) : actionId;
   return {
     label,
-    sprite: `data/ui_gfx/gun_actions/${actionId.toLowerCase()}.png`,
+    sprite:
+      fallbackSprites?.get(actionId) ||
+      `data/ui_gfx/gun_actions/${actionId.toLowerCase()}.png`,
   };
+}
+
+function buildStateSpriteMap(sample: StepFrameSample): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const st of [sample.postState, sample.preState]) {
+    for (const card of [...st.deck, ...st.hand, ...st.discarded, ...st.alwaysCasts]) {
+      if (card.actionId && card.sprite && !map.has(card.actionId)) {
+        map.set(card.actionId, card.sprite);
+      }
+    }
+  }
+  return map;
 }
 
 function drawTreeRowsList(
@@ -270,6 +286,8 @@ function drawTreeRowsList(
     yOffset?: number;
     clipMinY?: number;
     clipMaxY?: number;
+    spotlightRowIds?: ReadonlySet<string>;
+    fallbackSprites?: ReadonlyMap<string, string>;
   },
 ): void {
   const theme = resolveTheme(config);
@@ -343,12 +361,15 @@ function drawTreeRowsList(
 
     let cursorX = elbowX + indentW * 0.7;
 
+    const badgeH = Math.max(12, rowHeight - 12);
+    const badgeY = Math.round(y + (rowHeight - badgeH) / 2);
+
     // Sharp edge badge in Ubuntu Mono
     const badge = getEdgeBadgeLabel(row.node, config.locale);
     if (badge) {
       ctx.font = getMonoFont(10, config, 'bold');
       const bw = Math.max(26, ctx.measureText(badge).width + 8);
-      drawSharpRect(ctx, cursorX, y + 4, bw, rowHeight - 8);
+      drawSharpRect(ctx, cursorX, badgeY, bw, badgeH);
       ctx.fillStyle = '#162033';
       ctx.fill();
       ctx.fillStyle = edgeColor;
@@ -358,6 +379,16 @@ function drawTreeRowsList(
       cursorX += bw + 6;
     }
 
+    // Sharp white-background, black-symbol ⊙ badge for Spotlight-configured nodes (animation only)
+    if (rowOptions?.spotlightRowIds?.has(row.rowId)) {
+      const sw = badgeH;
+      drawSharpRect(ctx, cursorX, badgeY, sw, badgeH);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      drawSpotlightTargetIcon(ctx, cursorX + sw / 2, midY, 3.5, '#080a0f');
+      cursorX += sw + 6;
+    }
+
     // Dim row starting from spell icon when recursion limit is exceeded
     ctx.save();
     if (row.node.recursionLimited) {
@@ -365,7 +396,13 @@ function drawTreeRowsList(
     }
 
     // Crisp integer-scaled pixel spell icon
-    const info = resolveRowSpellInfo(row.node.actionId, config.locale, catalogMap, translations);
+    const info = resolveRowSpellInfo(
+      row.node.actionId,
+      config.locale,
+      catalogMap,
+      translations,
+      rowOptions?.fallbackSprites,
+    );
     const iconX = Math.round(cursorX);
     const iconY = Math.round(y + (rowHeight - iconSize) / 2);
     drawCrispPixelIcon(
@@ -453,12 +490,12 @@ export function renderEvalTreeModule(
   const preAnchor: EvalTreeScrollAnchor | null =
     sample.preState.evalTreeScrollAnchor ??
     (sample.preState.activeTreeRowId
-      ? { rowId: sample.preState.activeTreeRowId, mode: 'center' }
+      ? { rowId: sample.preState.activeTreeRowId, mode: 'reveal' }
       : null);
   const postAnchor: EvalTreeScrollAnchor | null =
     sample.postState.evalTreeScrollAnchor ??
     (sample.postState.activeTreeRowId
-      ? { rowId: sample.postState.activeTreeRowId, mode: 'center' }
+      ? { rowId: sample.postState.activeTreeRowId, mode: 'reveal' }
       : null);
 
   const preScrollY = computeEvalTreeAnchorScrollY(preRows, preAnchor, inner.height, rowHeight);
@@ -468,6 +505,11 @@ export function renderEvalTreeModule(
 
   const activeRows = postRows.length > 0 ? postRows : preRows;
   const activeRowId = sample.postState.activeTreeRowId;
+  const spotlightRowSet = new Set<string>([
+    ...(sample.preState.spotlightRowIds ?? []),
+    ...(sample.postState.spotlightRowIds ?? []),
+  ]);
+  const fallbackSprites = buildStateSpriteMap(sample);
   const fold =
     !sample.completed && sample.progress < 1
       ? detectEvalTreeFoldTransition(preRows, postRows)
@@ -512,7 +554,7 @@ export function renderEvalTreeModule(
         translations,
         false,
         false,
-        { rowIndexOffset: 0, yOffset: 0 },
+        { rowIndexOffset: 0, yOffset: 0, spotlightRowIds: spotlightRowSet, fallbackSprites },
       );
     }
 
@@ -547,6 +589,8 @@ export function renderEvalTreeModule(
             yOffset: -collapseH * foldT,
             clipMinY: clipTop,
             clipMaxY: clipBottom,
+            spotlightRowIds: spotlightRowSet,
+            fallbackSprites,
           },
         );
         ctx.restore();
@@ -575,6 +619,8 @@ export function renderEvalTreeModule(
         {
           rowIndexOffset: fold.removedStart,
           yOffset: collapseH * (1 - foldT),
+          spotlightRowIds: spotlightRowSet,
+          fallbackSprites,
         },
       );
     }
@@ -593,7 +639,49 @@ export function renderEvalTreeModule(
       sprites,
       catalogMap,
       translations,
+      false,
+      false,
+      { spotlightRowIds: spotlightRowSet, fallbackSprites },
     );
+  }
+
+  // Sticky Scroll overlay: keep only the active focused node pinned at top if scrolled above viewport
+  if (activeRowId) {
+    const focusIdx = activeRows.findIndex((r) => r.rowId === activeRowId);
+    if (focusIdx >= 0) {
+      const naturalY = inner.y + focusIdx * rowHeight - renderScrollY;
+      if (naturalY < inner.y) {
+        ctx.fillStyle = '#0e131f';
+        ctx.fillRect(Math.round(inner.x), Math.round(inner.y), Math.round(inner.width), rowHeight);
+        drawTreeRowsList(
+          ctx,
+          [activeRows[focusIdx]],
+          inner.x,
+          inner.y,
+          inner.width,
+          rowHeight,
+          0,
+          rowHeight,
+          activeRowId,
+          config,
+          sprites,
+          catalogMap,
+          translations,
+          false,
+          false,
+          {
+            rowIndexOffset: 0,
+            yOffset: 0,
+            clipMinY: inner.y,
+            clipMaxY: inner.y + rowHeight,
+            spotlightRowIds: spotlightRowSet,
+            fallbackSprites,
+          },
+        );
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.38)';
+        ctx.fillRect(Math.round(inner.x), Math.round(inner.y + rowHeight - 1), Math.round(inner.width), 1);
+      }
+    }
   }
 
   ctx.restore();

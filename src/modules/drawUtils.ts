@@ -211,6 +211,7 @@ export function drawSpellCard(
     highlightColor?: string;
     highlightAlpha?: number;
     highlightLineWidth?: number;
+    highlightDashed?: boolean;
     alpha?: number;
     scale?: number;
     flashUsesRed?: number;
@@ -281,6 +282,9 @@ export function drawSpellCard(
     const hlAlpha = options.highlightAlpha !== undefined ? Math.max(0, Math.min(1, options.highlightAlpha)) : 1;
     ctx.save();
     ctx.globalAlpha = baseAlpha * hlAlpha;
+    if (options.highlightDashed) {
+      ctx.setLineDash([5, 3]);
+    }
     drawSharpRect(ctx, ox - 2, oy - 2, cardPx + 4, cardPx + 4);
     ctx.lineWidth = options.highlightLineWidth ?? 2.5;
     ctx.strokeStyle = options.highlightColor;
@@ -341,6 +345,26 @@ export function drawSpellCard(
     ctx.restore();
   }
 
+  ctx.restore();
+}
+
+export function drawSpotlightTargetIcon(
+  ctx: MaeCanvasContext,
+  cx: number,
+  cy: number,
+  radius: number,
+  color: string,
+): void {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = Math.max(1.2, radius * 0.28);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy, Math.max(1.2, radius * 0.34), 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 }
 

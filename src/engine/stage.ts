@@ -99,6 +99,7 @@ export function createInitialStageState(overrides?: Partial<StageState>): StageS
     activeProjectileGroupId: overrides?.activeProjectileGroupId ?? null,
     activeCastWait: overrides?.activeCastWait ? { ...overrides.activeCastWait } : null,
     spotlightStack: overrides?.spotlightStack ? cloneSpotlightFrames(overrides.spotlightStack) : [],
+    spotlightRowIds: overrides?.spotlightRowIds ? [...overrides.spotlightRowIds] : [],
   };
 }
 
@@ -126,6 +127,7 @@ export function cloneStageState(state: StageState): StageState {
     activeProjectileGroupId: state.activeProjectileGroupId,
     activeCastWait: state.activeCastWait,
     spotlightStack: state.spotlightStack,
+    spotlightRowIds: state.spotlightRowIds,
   });
 }
 
@@ -492,14 +494,12 @@ export function applyStepOpsToState(
         } else {
           next.compressedTrees.push(node);
         }
-        if (next.activeTreeRowId === null) {
-          const order = collectTreeRowIdsPreorder(next.compressedTrees);
-          next.evalTreeScrollAnchor = pushRevealScrollAnchor(
-            next.evalTreeScrollAnchor,
-            node.rowId,
-            order.indexOf(node.rowId),
-          );
-        }
+        const order = collectTreeRowIdsPreorder(next.compressedTrees);
+        next.evalTreeScrollAnchor = pushRevealScrollAnchor(
+          next.evalTreeScrollAnchor,
+          node.rowId,
+          order.indexOf(node.rowId),
+        );
         break;
       }
       case 'increment_tree_repeat': {
@@ -538,14 +538,15 @@ export function applyStepOpsToState(
           const resolved = resolveTreeNodeTarget(next.compressedTrees, rawTarget);
           if (resolved !== null) {
             const order = collectTreeRowIdsPreorder(next.compressedTrees);
+            const idx = order.indexOf(resolved);
             next.activeTreeRowId = resolved;
-            next.evalTreeScrollAnchor = {
-              rowId: resolved,
-              mode: 'center',
-              rowIndex: order.indexOf(resolved),
-              lockedRowCount: order.length,
-              prev: null,
-            };
+            if (idx > maxAnchorRowIndex(next.evalTreeScrollAnchor)) {
+              next.evalTreeScrollAnchor = pushRevealScrollAnchor(
+                next.evalTreeScrollAnchor,
+                resolved,
+                idx,
+              );
+            }
           }
         }
         break;
@@ -584,7 +585,7 @@ export function applyStepOpsToState(
           if (next.activeTreeRowId && !afterSet.has(next.activeTreeRowId)) {
             next.activeTreeRowId = fallbackId;
           }
-          if (next.activeTreeRowId === null && addedRowIds.length > 0) {
+          if (addedRowIds.length > 0) {
             const lastAddedId = addedRowIds[addedRowIds.length - 1];
             next.evalTreeScrollAnchor = pushRevealScrollAnchor(
               next.evalTreeScrollAnchor,
@@ -610,14 +611,15 @@ export function applyStepOpsToState(
         next.spotlightStack.push(frame);
         if (frame.rowId) {
           const order = collectTreeRowIdsPreorder(next.compressedTrees);
+          const idx = order.indexOf(frame.rowId);
           next.activeTreeRowId = frame.rowId;
-          next.evalTreeScrollAnchor = {
-            rowId: frame.rowId,
-            mode: 'center',
-            rowIndex: order.indexOf(frame.rowId),
-            lockedRowCount: order.length,
-            prev: null,
-          };
+          if (idx > maxAnchorRowIndex(next.evalTreeScrollAnchor)) {
+            next.evalTreeScrollAnchor = pushRevealScrollAnchor(
+              next.evalTreeScrollAnchor,
+              frame.rowId,
+              idx,
+            );
+          }
         }
         break;
       }
@@ -652,6 +654,18 @@ export function applyStepOpsToState(
         if (typeof p.removeNodeId === 'string' && p.removeNodeId) {
           top.litChildNodeIds = top.litChildNodeIds.filter((id) => id !== p.removeNodeId);
         }
+        if (p.setActiveChild === null) {
+          top.activeChildNodeId = undefined;
+          top.activeChildInstanceId = undefined;
+        } else if (p.setActiveChild && typeof p.setActiveChild === 'object') {
+          const child = p.setActiveChild as { nodeId?: unknown; instanceId?: unknown };
+          if (typeof child.nodeId === 'string' && child.nodeId) {
+            top.activeChildNodeId = child.nodeId;
+          }
+          if (typeof child.instanceId === 'number') {
+            top.activeChildInstanceId = child.instanceId;
+          }
+        }
         break;
       }
       case 'exit_spotlight': {
@@ -675,17 +689,9 @@ export function applyStepOpsToState(
         }
         const resumed = next.spotlightStack[next.spotlightStack.length - 1];
         if (resumed && resumed.rowId) {
-          const order = collectTreeRowIdsPreorder(next.compressedTrees);
           const resolved = resolveTreeNodeTarget(next.compressedTrees, resumed.rowId) ?? resumed.rowId;
           resumed.rowId = resolved;
           next.activeTreeRowId = resolved;
-          next.evalTreeScrollAnchor = {
-            rowId: resolved,
-            mode: 'center',
-            rowIndex: order.indexOf(resolved),
-            lockedRowCount: order.length,
-            prev: null,
-          };
         } else {
           next.activeTreeRowId = null;
         }

@@ -200,6 +200,11 @@ export async function buildSceneTimeline(
         );
       }
     },
+    setSpotlightRowIds(rowIds: string[]) {
+      if (!timeline) {
+        initialState.spotlightRowIds = [...rowIds];
+      }
+    },
   };
 
   const anim: SceneAnimApi = {

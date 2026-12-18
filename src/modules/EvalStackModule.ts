@@ -32,9 +32,14 @@ export function computeEvalStackScroll(
 function buildFrameCard(
   frame: ActiveActionFrame,
   catalogMap?: Map<string, SpellDefinition>,
+  fallbackCards?: ReadonlyMap<string, CardInstance>,
 ): CardInstance {
   const def = catalogMap?.get(frame.actionId);
-  const sprite = def?.sprite || `data/ui_gfx/gun_actions/${frame.actionId.toLowerCase()}.png`;
+  const fallback = fallbackCards?.get(frame.actionId);
+  const sprite =
+    def?.sprite ||
+    fallback?.sprite ||
+    `data/ui_gfx/gun_actions/${frame.actionId.toLowerCase()}.png`;
   return {
     instanceId: frame.instanceId ?? 0,
     actionId: frame.actionId,
@@ -42,8 +47,8 @@ function buildFrameCard(
     usesRemaining: -1,
     isAlwaysCast: frame.edgeType === 'always_cast',
     sprite,
-    type: def?.type ?? 0,
-    mana: def?.mana ?? 0,
+    type: def?.type ?? fallback?.type ?? 0,
+    mana: def?.mana ?? fallback?.mana ?? 0,
   };
 }
 
@@ -107,6 +112,21 @@ export function renderEvalStackModule(
   const slotY = (idx: number, scroll: number) =>
     inner.y + inner.height - bottomPad - (idx + 1) * itemH + scroll;
 
+  const preSpots = sample.preState.spotlightStack ?? [];
+  const postSpots = sample.postState.spotlightStack ?? [];
+  const preSpotNodeIds = new Set(preSpots.map((s) => s.nodeId));
+  const postSpotNodeIds = new Set(postSpots.map((s) => s.nodeId));
+  const preActiveChildNodeId = preSpots.length > 0 ? preSpots[preSpots.length - 1].activeChildNodeId : undefined;
+  const postActiveChildNodeId = postSpots.length > 0 ? postSpots[postSpots.length - 1].activeChildNodeId : undefined;
+  const fallbackCardByAction = new Map<string, CardInstance>();
+  for (const st of [sample.postState, sample.preState]) {
+    for (const c of [...st.deck, ...st.hand, ...st.discarded, ...st.alwaysCasts]) {
+      if (c.actionId && c.sprite && !fallbackCardByAction.has(c.actionId)) {
+        fallbackCardByAction.set(c.actionId, c);
+      }
+    }
+  }
+
   const drawStackFrame = (
     frame: ActiveActionFrame,
     idx: number,
@@ -114,20 +134,31 @@ export function renderEvalStackModule(
     alpha: number,
     highlightAlpha: number,
     isTopHighlight: boolean,
+    spotIds: Set<string>,
+    activeChildId: string | undefined,
   ) => {
     if (alpha <= 0.01) return;
     if (y + itemH < inner.y - 6 || y > inner.y + inner.height + 6) return;
 
-    const card = buildFrameCard(frame, catalogMap);
+    const isSpot = spotIds.has(frame.nodeId);
+    const isDirectChild = !isSpot && Boolean(activeChildId && frame.nodeId === activeChildId);
+
+    const hlColor = isSpot || isDirectChild ? '#ffffff' : '#f97316';
+    const hlAlpha = isSpot || isDirectChild ? 1 : highlightAlpha;
+    const hlLineWidth = isSpot || isDirectChild || isTopHighlight ? 2.5 : 2;
+    const hlDashed = isDirectChild;
+
+    const card = buildFrameCard(frame, catalogMap, fallbackCardByAction);
     const hasDepthTag = inner.width >= 72;
     const cardX = Math.round(inner.x + (inner.width - cardSize) / 2 + (hasDepthTag ? 5 : 0));
     const cardY = Math.round(y);
 
     drawSpellCard(ctx, card, cardX, cardY, cardSize, sprites, config, {
       alpha,
-      highlightColor: '#f97316',
-      highlightAlpha,
-      highlightLineWidth: isTopHighlight ? 2.5 : 2,
+      highlightColor: hlColor,
+      highlightAlpha: hlAlpha,
+      highlightLineWidth: hlLineWidth,
+      highlightDashed: hlDashed,
       showUsesBadge: false,
       showAlwaysCastBadge: card.isAlwaysCast,
     });
@@ -135,8 +166,8 @@ export function renderEvalStackModule(
     if (hasDepthTag) {
       ctx.save();
       ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-      ctx.fillStyle = isTopHighlight ? '#f97316' : '#64748b';
-      ctx.font = getMonoFont(10, config, isTopHighlight ? 'bold' : 'normal');
+      ctx.fillStyle = isSpot || isDirectChild ? '#ffffff' : isTopHighlight ? '#f97316' : '#64748b';
+      ctx.font = getMonoFont(10, config, isSpot || isDirectChild || isTopHighlight ? 'bold' : 'normal');
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(idx + 1), inner.x + 2, cardY + cardSize / 2);
@@ -150,11 +181,11 @@ export function renderEvalStackModule(
     for (let i = 0; i < newTopIdx; i++) {
       const y = slotY(i, scrollOffset);
       const hlAlpha = i === prevTopIdx ? lerp(1, 0.28, t) : 0.28;
-      drawStackFrame(postStack[i], i, y, 1, hlAlpha, false);
+      drawStackFrame(postStack[i], i, y, 1, hlAlpha, false, postSpotNodeIds, postActiveChildNodeId);
     }
     const targetTopY = slotY(newTopIdx, postScroll);
     const pushY = lerp(targetTopY - slideDist, targetTopY, t);
-    drawStackFrame(postStack[newTopIdx], newTopIdx, pushY, t, 1, true);
+    drawStackFrame(postStack[newTopIdx], newTopIdx, pushY, t, 1, true, postSpotNodeIds, postActiveChildNodeId);
   } else if (isPopping) {
     const popNodeId = typeof popOp?.payload.nodeId === 'string' ? popOp.payload.nodeId : '';
     let popIdx = popNodeId ? preStack.findIndex((f) => f.nodeId === popNodeId) : -1;
@@ -165,17 +196,26 @@ export function renderEvalStackModule(
       const y = slotY(i, scrollOffset);
       const isNewTop = i === newTopIdx;
       const hlAlpha = isNewTop ? lerp(0.28, 1, t) : 0.28;
-      drawStackFrame(postStack[i], i, y, 1, hlAlpha, isNewTop);
+      drawStackFrame(postStack[i], i, y, 1, hlAlpha, isNewTop, postSpotNodeIds, postActiveChildNodeId);
     }
 
     const startPopY = slotY(popIdx, preScroll);
     const popY = lerp(startPopY, startPopY - slideDist, t);
-    drawStackFrame(preStack[popIdx], popIdx, popY, 1 - t, 1, true);
+    drawStackFrame(preStack[popIdx], popIdx, popY, 1 - t, 1, true, preSpotNodeIds, preActiveChildNodeId);
   } else {
     const topIdx = postStack.length - 1;
     for (let i = 0; i < postStack.length; i++) {
       const isTop = i === topIdx;
-      drawStackFrame(postStack[i], i, slotY(i, postScroll), 1, isTop ? 1 : 0.28, isTop);
+      drawStackFrame(
+        postStack[i],
+        i,
+        slotY(i, postScroll),
+        1,
+        isTop ? 1 : 0.28,
+        isTop,
+        postSpotNodeIds,
+        postActiveChildNodeId,
+      );
     }
   }
 

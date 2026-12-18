@@ -94,7 +94,7 @@ export type SpotlightNodeSpec =
       mode?: SpotlightMode;
     };
 
-export type SpotlightLogCategory = 'stat' | 'extra' | 'projectile' | 'draw' | 'act';
+export type SpotlightLogCategory = 'stat' | 'extra' | 'projectile' | 'draw' | 'act' | 'exit';
 
 export interface SpotlightLogBadge {
   labelEn: string;
@@ -119,6 +119,8 @@ export interface SpotlightFrame {
   entries: SpotlightLogEntry[];
   litChildInstanceIds: number[];
   litChildNodeIds: string[];
+  activeChildNodeId?: string;
+  activeChildInstanceId?: number;
 }
 
 export interface EvalTreeScrollAnchor {
@@ -133,6 +135,7 @@ export interface CardHighlightStyle {
   color: string;
   alpha: number;
   lineWidth: number;
+  dashed?: boolean;
 }
 
 export interface CardLandingHighlight extends CardHighlightStyle {
@@ -172,6 +175,7 @@ export interface StageState {
   activeProjectileGroupId: string | null;
   activeCastWait: ActiveCastWait | null;
   spotlightStack: SpotlightFrame[];
+  spotlightRowIds: string[];
 }
 
 export type StepOpType =
@@ -275,6 +279,7 @@ export interface SceneStageApi {
   setWandMeta(wand: Partial<WandConfig>): void;
   setEnvParams(env: EnvConfig): void;
   initDeck(spells: Array<string | CardInstance>, alwaysCasts?: Array<string | CardInstance>): void;
+  setSpotlightRowIds(rowIds: string[]): void;
 }
 
 export interface DrawSpellParams {
@@ -293,6 +298,8 @@ export interface MoveCardParams {
   instanceId?: number;
   isWrap?: boolean;
   isDraw?: boolean;
+  spotlightDraw?: boolean;
+  spotlightTransfer?: boolean;
   duration?: number;
   highlightColor?: string;
   easing?: EasingName;
@@ -302,6 +309,7 @@ export interface BulkCardTransferParams {
   transferKind: BulkTransferKind;
   items: BulkTransferItem[];
   isWrap?: boolean;
+  spotlightTransfer?: boolean;
   duration?: number;
   easing?: EasingName;
 }

@@ -16,6 +16,7 @@ import {
   drawModulePanel,
   drawSharpRect,
   drawSpellCard,
+  drawSpotlightTargetIcon,
   getFont,
   getMonoFont,
   localizeLabel,
@@ -206,6 +207,9 @@ function drawCardHighlightFrame(
   const oy = Math.round(y);
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, style.alpha));
+  if (style.dashed) {
+    ctx.setLineDash([5, 3]);
+  }
   drawSharpRect(ctx, ox - 2, oy - 2, cardSize + 4, cardSize + 4);
   ctx.lineWidth = style.lineWidth;
   ctx.strokeStyle = style.color;
@@ -264,6 +268,12 @@ function getCardDimAmount(sample: StepFrameSample, instanceId: number, t: number
   return sample.completed ? postDim : lerp(preDim, postDim, t);
 }
 
+function getSpotlightGlobalDim(sample: StepFrameSample, t: number): number {
+  const preVal = sample.preState.spotlightStack && sample.preState.spotlightStack.length > 0 ? MAX_SPOTLIGHT_DIM : 0;
+  const postVal = sample.postState.spotlightStack && sample.postState.spotlightStack.length > 0 ? MAX_SPOTLIGHT_DIM : 0;
+  return sample.completed ? postVal : lerp(preVal, postVal, t);
+}
+
 function getTopSpotlight(state: StageState): SpotlightFrame | null {
   if (!state.spotlightStack || state.spotlightStack.length === 0) return null;
   return state.spotlightStack[state.spotlightStack.length - 1];
@@ -292,9 +302,21 @@ function drawSpotlightLogRow(
   config: RenderConfig,
 ): void {
   if (alpha <= 0.01) return;
-  const text = config.locale === 'zh-cn' ? entry.textZh : entry.textEn;
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  if (entry.category === 'exit') {
+    const sqSize = 6;
+    ctx.fillStyle = entry.accentColor;
+    ctx.fillRect(Math.round(x), Math.round(midY - sqSize / 2), sqSize, sqSize);
+    ctx.font = getMonoFont(11, config, 'bold');
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Exit', x + sqSize + 5, midY);
+    ctx.restore();
+    return;
+  }
+
+  const text = config.locale === 'zh-cn' ? entry.textZh : entry.textEn;
   ctx.font = getSpotlightEntryFont(entry, config);
   ctx.fillStyle = entry.accentColor;
   ctx.textAlign = 'left';
@@ -324,6 +346,10 @@ function measureSpotlightEntryWidth(
   entry: SpotlightLogEntry,
   config: RenderConfig,
 ): number {
+  if (entry.category === 'exit') {
+    ctx.font = getMonoFont(11, config, 'bold');
+    return 11 + Math.ceil(ctx.measureText('Exit').width);
+  }
   const text = config.locale === 'zh-cn' ? entry.textZh : entry.textEn;
   ctx.font = getSpotlightEntryFont(entry, config);
   let w = Math.ceil(ctx.measureText(text).width);
@@ -335,19 +361,31 @@ function measureSpotlightEntryWidth(
   return w;
 }
 
-function drawSingleSpotlightInfoBox(
+interface SpotlightBoxGeometry {
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  headerH: number;
+  padX: number;
+  padY: number;
+  rowH: number;
+  bodyH: number;
+  notchX: number;
+  flippedAbove: boolean;
+  visibleEntries: SpotlightLogEntry[];
+}
+
+function computeSpotlightBoxGeometry(
   ctx: MaeCanvasContext,
   anchorPos: LiveCardRenderPos,
   cardSize: number,
   frame: SpotlightFrame,
   prevEntries: SpotlightLogEntry[] | null,
   scrollT: number,
-  boxAlpha: number,
   ySlide: number,
   config: RenderConfig,
-): void {
-  if (boxAlpha <= 0.01) return;
-
+): SpotlightBoxGeometry {
   const entries = frame.entries;
   const headerH = 18;
   const rowH = 18;
@@ -368,12 +406,10 @@ function drawSingleSpotlightInfoBox(
     }
   }
 
-  const titleTag = localizeLabel(config.locale, '聚焦', 'SPOT');
   ctx.font = getMonoFont(10, config, 'bold');
   const idW = ctx.measureText(frame.actionId).width;
-  ctx.font = config.locale === 'zh-cn' ? getFont(10, config, 'bold') : getMonoFont(10, config, 'bold');
-  const tagW = ctx.measureText(titleTag).width;
-  const headerMinW = Math.ceil(idW + tagW + padX * 2 + 16);
+  const iconSlotW = 14;
+  const headerMinW = Math.ceil(idW + iconSlotW + padX * 2 + 12);
   const measuredEntries = isAddingLine && entries.length > 3 ? entries.slice(-4) : visibleEntries;
   let maxRowW = headerMinW;
   for (const e of measuredEntries) {
@@ -392,14 +428,42 @@ function drawSingleSpotlightInfoBox(
     boxY = Math.round(anchorPos.y - boxH - 7 - ySlide);
     flippedAbove = true;
   }
-
-  ctx.save();
-  ctx.globalAlpha = Math.max(0, Math.min(1, boxAlpha));
-
-  // Crisp top/bottom connector tab pointing to the spotlighted card
   const notchX = Math.round(Math.max(boxX + 4, Math.min(cardCenterX - 3, boxX + boxW - 10)));
-  ctx.fillStyle = '#38bdf8';
-  ctx.fillRect(notchX, flippedAbove ? boxY + boxH : boxY - 4, 6, 4);
+
+  return {
+    boxX,
+    boxY,
+    boxW,
+    boxH,
+    headerH,
+    padX,
+    padY,
+    rowH,
+    bodyH,
+    notchX,
+    flippedAbove,
+    visibleEntries,
+  };
+}
+
+function drawSpotlightBoxChrome(
+  ctx: MaeCanvasContext,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+  headerH: number,
+  padX: number,
+  notchX: number,
+  flippedAbove: boolean,
+  alpha: number,
+): void {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+
+  // Crisp top/bottom white connector tab pointing to the spotlighted card
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(Math.round(notchX), flippedAbove ? Math.round(boxY + boxH) : Math.round(boxY - 4), 6, 4);
 
   // Sharp 0px panel background & header strip
   drawSharpRect(ctx, boxX, boxY, boxW, boxH);
@@ -407,18 +471,66 @@ function drawSingleSpotlightInfoBox(
   ctx.fill();
 
   ctx.fillStyle = 'rgba(30, 41, 59, 0.95)';
-  ctx.fillRect(boxX, boxY, boxW, headerH);
+  ctx.fillRect(Math.round(boxX), Math.round(boxY), Math.round(boxW), headerH);
 
+  // Top-right crisp vector ⊙ icon
+  drawSpotlightTargetIcon(ctx, Math.round(boxX + boxW - padX - 4), boxY + headerH / 2, 3.8, '#ffffff');
+  ctx.restore();
+}
+
+function drawSpotlightBoxBorder(
+  ctx: MaeCanvasContext,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+  alpha: number,
+): void {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  drawSharpRect(ctx, boxX, boxY, boxW, boxH);
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = '#ffffff';
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawSingleSpotlightInfoBox(
+  ctx: MaeCanvasContext,
+  anchorPos: LiveCardRenderPos,
+  cardSize: number,
+  frame: SpotlightFrame,
+  prevEntries: SpotlightLogEntry[] | null,
+  scrollT: number,
+  boxAlpha: number,
+  ySlide: number,
+  config: RenderConfig,
+): void {
+  if (boxAlpha <= 0.01) return;
+
+  const entries = frame.entries;
+  const isAddingLine = prevEntries !== null && entries.length > prevEntries.length;
+  const geom = computeSpotlightBoxGeometry(
+    ctx,
+    anchorPos,
+    cardSize,
+    frame,
+    prevEntries,
+    scrollT,
+    ySlide,
+    config,
+  );
+  const { boxX, boxY, boxW, boxH, headerH, padX, padY, rowH, bodyH, notchX, flippedAbove, visibleEntries } = geom;
+
+  drawSpotlightBoxChrome(ctx, boxX, boxY, boxW, boxH, headerH, padX, notchX, flippedAbove, boxAlpha);
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, boxAlpha));
   ctx.font = getMonoFont(10, config, 'bold');
-  ctx.fillStyle = '#38bdf8';
+  ctx.fillStyle = '#ffffff';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillText(frame.actionId, boxX + padX, boxY + headerH / 2);
-
-  ctx.fillStyle = '#64748b';
-  ctx.font = config.locale === 'zh-cn' ? getFont(10, config, 'bold') : getMonoFont(10, config, 'bold');
-  ctx.textAlign = 'right';
-  ctx.fillText(titleTag, boxX + boxW - padX, boxY + headerH / 2);
 
   if (bodyH > 1) {
     const bodyTop = boxY + headerH + padY;
@@ -473,14 +585,91 @@ function drawSingleSpotlightInfoBox(
     }
     ctx.restore();
   }
-
-  // Crisp single border
-  drawSharpRect(ctx, boxX, boxY, boxW, boxH);
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = '#38bdf8';
-  ctx.stroke();
-
   ctx.restore();
+
+  drawSpotlightBoxBorder(ctx, boxX, boxY, boxW, boxH, boxAlpha);
+}
+
+function drawMorphingSpotlightSwitchBox(
+  ctx: MaeCanvasContext,
+  preAnchor: LiveCardRenderPos,
+  postAnchor: LiveCardRenderPos,
+  cardSize: number,
+  preSpot: SpotlightFrame,
+  postSpot: SpotlightFrame,
+  t: number,
+  shakeX: number,
+  config: RenderConfig,
+  shakeY = 0,
+): void {
+  const preGeom = computeSpotlightBoxGeometry(ctx, preAnchor, cardSize, preSpot, null, 1, 0, config);
+  const postGeom = computeSpotlightBoxGeometry(ctx, postAnchor, cardSize, postSpot, null, 1, 0, config);
+
+  const boxX = Math.round(lerp(preGeom.boxX, postGeom.boxX, t)) + shakeX;
+  const boxY = Math.round(lerp(preGeom.boxY, postGeom.boxY, t)) + shakeY;
+  const boxW = Math.round(lerp(preGeom.boxW, postGeom.boxW, t));
+  const boxH = Math.round(lerp(preGeom.boxH, postGeom.boxH, t));
+  const headerH = postGeom.headerH;
+  const padX = postGeom.padX;
+  const padY = postGeom.padY;
+  const rowH = postGeom.rowH;
+  const notchX = Math.round(lerp(preGeom.notchX, postGeom.notchX, t)) + shakeX;
+  const flippedAbove = t >= 0.5 ? postGeom.flippedAbove : preGeom.flippedAbove;
+
+  drawSpotlightBoxChrome(ctx, boxX, boxY, boxW, boxH, headerH, padX, notchX, flippedAbove, 1);
+
+  // Header actionId: steady if unchanged, zero-overlap 2-phase crossfade if different spell
+  const outAlpha = Math.max(0, 1 - t / 0.45);
+  const inAlpha = Math.max(0, (t - 0.55) / 0.45);
+
+  ctx.save();
+  ctx.font = getMonoFont(10, config, 'bold');
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  if (preSpot.actionId === postSpot.actionId) {
+    ctx.fillText(postSpot.actionId, boxX + padX, boxY + headerH / 2);
+  } else {
+    if (outAlpha > 0.01) {
+      ctx.globalAlpha = outAlpha;
+      ctx.fillText(preSpot.actionId, boxX + padX, boxY + headerH / 2);
+    }
+    if (inAlpha > 0.01) {
+      ctx.globalAlpha = inAlpha;
+      ctx.fillText(postSpot.actionId, boxX + padX, boxY + headerH / 2);
+    }
+  }
+  ctx.restore();
+
+  // Body entries zero-overlap crossfade clipped inside morphing box
+  const bodyClipH = Math.max(0, boxH - headerH - 1);
+  if (bodyClipH > 1) {
+    const bodyTop = boxY + headerH + padY;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(boxX + 1, boxY + headerH, Math.max(1, boxW - 2), bodyClipH);
+    ctx.clip();
+
+    if (outAlpha > 0.01) {
+      for (let i = 0; i < preGeom.visibleEntries.length; i++) {
+        const entry = preGeom.visibleEntries[i];
+        const isNewest = i === preGeom.visibleEntries.length - 1;
+        const rowMidY = bodyTop + i * rowH + rowH / 2 - 4 * (1 - outAlpha);
+        drawSpotlightLogRow(ctx, entry, boxX + padX, rowMidY, outAlpha * (isNewest ? 1.0 : 0.74), config);
+      }
+    }
+    if (inAlpha > 0.01) {
+      for (let i = 0; i < postGeom.visibleEntries.length; i++) {
+        const entry = postGeom.visibleEntries[i];
+        const isNewest = i === postGeom.visibleEntries.length - 1;
+        const rowMidY = bodyTop + i * rowH + rowH / 2 + 4 * (1 - inAlpha);
+        drawSpotlightLogRow(ctx, entry, boxX + padX, rowMidY, inAlpha * (isNewest ? 1.0 : 0.74), config);
+      }
+    }
+    ctx.restore();
+  }
+
+  drawSpotlightBoxBorder(ctx, boxX, boxY, boxW, boxH, 1);
 }
 
 interface LiveCardRenderPos {
@@ -499,9 +688,17 @@ interface FlyingCardAnim {
   endP: number;
   isWrap: boolean;
   isTopLayer: boolean;
+  flightFrameKind: 'draw' | 'spotlight_draw' | 'spotlight_transfer' | 'reject' | null;
   flightHighlight: CardHighlightStyle | null;
   rejectShake: boolean;
   rejectReason: 'mana' | 'uses' | null;
+}
+
+interface ResolvedTransferFrame {
+  item: FlyingCardAnim;
+  drawX: number;
+  drawY: number;
+  hlAlpha: number;
 }
 
 interface ResolvedTopLayerFlight {
@@ -552,10 +749,13 @@ function renderDeckHighlightLayers(
   activeTopFlights: ResolvedTopLayerFlight[],
   sprites?: SpriteLoader,
   overlays?: Array<() => void>,
+  activeTransferFrames: ResolvedTransferFrame[] = [],
 ): void {
   const t = sample.completed ? 1 : applyEasing(sample.progress, sample.easing);
   const isStepComplete = sample.completed || sample.progress >= 1;
   const getDim = (id: number) => getCardDimAmount(sample, id, t);
+  const globalDim = getSpotlightGlobalDim(sample, t);
+  const lowLayerDimFactor = Math.max(0.15, 1 - globalDim * 0.85);
   const preStack = sample.preState.activeActionStack;
   const postStack = sample.postState.activeActionStack;
   const fallbackState = sample.completed ? sample.postState : sample.preState;
@@ -563,6 +763,39 @@ function renderDeckHighlightLayers(
     preStack.length > 0 ? preStack[preStack.length - 1].instanceId : undefined;
   const postTopId =
     postStack.length > 0 ? postStack[postStack.length - 1].instanceId : undefined;
+
+  // Draw flying card bodies BEFORE any frame layers so frames respect strict Z-order
+  const resolvedTopFrames: Array<{
+    item: FlyingCardAnim;
+    drawX: number;
+    drawY: number;
+    hlAlpha: number;
+  }> = [];
+
+  if (!isStepComplete) {
+    for (const { item, localP, drawX, drawY, flashUsesRed } of activeTopFlights) {
+      drawSpellCard(ctx, item.card, drawX, drawY, cardSize, sprites, config, {
+        flashUsesRed,
+        dimAmount: getDim(item.card.instanceId),
+      });
+
+      if (item.flightHighlight) {
+        let hlAlpha = 0;
+        if (item.rejectReason !== null) {
+          if (localP < 0.15) {
+            hlAlpha = item.flightHighlight.alpha * (localP / 0.15);
+          } else if (localP <= 0.80) {
+            hlAlpha = item.flightHighlight.alpha;
+          } else if (localP < 0.96) {
+            hlAlpha = item.flightHighlight.alpha * Math.max(0, 1 - (localP - 0.80) / 0.16);
+          }
+        } else {
+          hlAlpha = item.flightHighlight.alpha * computeDrawHighlightAlpha(localP);
+        }
+        resolvedTopFrames.push({ item, drawX, drawY, hlAlpha });
+      }
+    }
+  }
 
   ctx.save();
   ctx.beginPath();
@@ -594,15 +827,14 @@ function renderDeckHighlightLayers(
     if (baseAlpha <= 0.005) continue;
     const pos = liveCardPos.get(id) ?? findCardZonePos(fallbackState, zones, cardSize, id);
     if (!pos) continue;
-    const cardAlpha = (pos.alpha ?? 1) * Math.max(0.15, 1 - getDim(id) * 0.85);
     drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
       color: '#f97316',
-      alpha: baseAlpha * cardAlpha,
+      alpha: baseAlpha * (pos.alpha ?? 1) * lowLayerDimFactor,
       lineWidth: 2,
     });
   }
 
-  // Layer 2 (Middle): Persistent bright-orange cursor (#f97316, alpha 1.0) gliding to stack top
+  // Layer 2: Persistent bright-orange cursor (#f97316, alpha 1.0) gliding to stack top (dims in Spotlight)
   if (isStepComplete) {
     if (postTopId !== undefined) {
       const pos =
@@ -610,7 +842,7 @@ function renderDeckHighlightLayers(
       if (pos) {
         drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
           color: '#f97316',
-          alpha: (pos.alpha ?? 1) * Math.max(0.15, 1 - getDim(postTopId) * 0.85),
+          alpha: (pos.alpha ?? 1) * lowLayerDimFactor,
           lineWidth: 2.5,
         });
       }
@@ -621,7 +853,7 @@ function renderDeckHighlightLayers(
     if (toPos) {
       drawCardHighlightFrame(ctx, toPos.x, toPos.y, cardSize, {
         color: '#f97316',
-        alpha: t * (toPos.alpha ?? 1),
+        alpha: t * (toPos.alpha ?? 1) * lowLayerDimFactor,
         lineWidth: 2.5,
       });
     }
@@ -631,7 +863,7 @@ function renderDeckHighlightLayers(
     if (fromPos) {
       drawCardHighlightFrame(ctx, fromPos.x, fromPos.y, cardSize, {
         color: '#f97316',
-        alpha: (1 - t) * (fromPos.alpha ?? 1),
+        alpha: (1 - t) * (fromPos.alpha ?? 1) * lowLayerDimFactor,
         lineWidth: 2.5,
       });
     }
@@ -642,7 +874,7 @@ function renderDeckHighlightLayers(
       if (curPos) {
         drawCardHighlightFrame(ctx, curPos.x, curPos.y, cardSize, {
           color: '#f97316',
-          alpha: (curPos.alpha ?? 1) * Math.max(0.15, 1 - getDim(postTopId) * 0.85),
+          alpha: (curPos.alpha ?? 1) * lowLayerDimFactor,
           lineWidth: 2.5,
         });
       }
@@ -654,7 +886,7 @@ function renderDeckHighlightLayers(
       if (fromPos && toPos) {
         const curX = lerp(fromPos.x, toPos.x, t);
         const curY = lerp(fromPos.y, toPos.y, t);
-        const alpha = lerp(fromPos.alpha ?? 1, toPos.alpha ?? 1, t);
+        const alpha = lerp(fromPos.alpha ?? 1, toPos.alpha ?? 1, t) * lowLayerDimFactor;
         drawCardHighlightFrame(ctx, curX, curY, cardSize, {
           color: '#f97316',
           alpha,
@@ -663,73 +895,266 @@ function renderDeckHighlightLayers(
       } else if (toPos) {
         drawCardHighlightFrame(ctx, toPos.x, toPos.y, cardSize, {
           color: '#f97316',
-          alpha: t * (toPos.alpha ?? 1),
+          alpha: t * (toPos.alpha ?? 1) * lowLayerDimFactor,
           lineWidth: 2.5,
         });
       } else if (fromPos) {
         drawCardHighlightFrame(ctx, fromPos.x, fromPos.y, cardSize, {
           color: '#f97316',
-          alpha: (1 - t) * (fromPos.alpha ?? 1),
+          alpha: (1 - t) * (fromPos.alpha ?? 1) * lowLayerDimFactor,
           lineWidth: 2.5,
         });
       }
     }
   }
 
-  // Active Spotlight outline on the spotlighted host card (smooth enter/exit/switch)
-  const preSpot = getTopSpotlight(sample.preState);
-  const postSpot = getTopSpotlight(sample.postState);
-  const drawSpotFrame = (spot: SpotlightFrame | null, alphaScale: number) => {
-    if (!spot || spot.instanceId === undefined || alphaScale <= 0.01) return;
-    const pos =
-      liveCardPos.get(spot.instanceId) ??
-      findCardZonePos(fallbackState, zones, cardSize, spot.instanceId);
-    if (!pos) return;
-    drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
-      color: '#38bdf8',
-      alpha: alphaScale * (pos.alpha ?? 1),
-      lineWidth: 2.5,
-    });
-  };
-  if (isStepComplete) {
-    drawSpotFrame(postSpot, 1);
-  } else if (preSpot && postSpot && preSpot.nodeId === postSpot.nodeId) {
-    drawSpotFrame(postSpot, 1);
-  } else {
-    if (preSpot) drawSpotFrame(preSpot, 1 - t);
-    if (postSpot) drawSpotFrame(postSpot, t);
-  }
-
   ctx.restore();
 
-  // Layer 3 (Top): Drawn / Always-Cast / Rejected flying cards + blue/teal/red frame on top of all
-  if (!isStepComplete) {
-    for (const { item, localP, drawX, drawY, flashUsesRed } of activeTopFlights) {
-      drawSpellCard(ctx, item.card, drawX, drawY, cardSize, sprites, config, {
-        flashUsesRed,
-        dimAmount: getDim(item.card.instanceId),
+  // Layer 3: Normal draw blue/teal frames (solid, dims in Spotlight)
+  for (const { item, drawX, drawY, hlAlpha } of resolvedTopFrames) {
+    if (item.flightFrameKind === 'draw' && item.flightHighlight) {
+      drawCardHighlightFrame(ctx, drawX, drawY, cardSize, {
+        color: item.flightHighlight.color,
+        alpha: hlAlpha * lowLayerDimFactor,
+        lineWidth: item.flightHighlight.lineWidth,
+        dashed: false,
       });
+    }
+  }
 
-      if (item.flightHighlight) {
-        let hlAlpha = 0;
-        if (item.rejectReason !== null) {
-          if (localP < 0.15) {
-            hlAlpha = item.flightHighlight.alpha * (localP / 0.15);
-          } else if (localP <= 0.80) {
-            hlAlpha = item.flightHighlight.alpha;
-          } else if (localP < 0.96) {
-            hlAlpha = item.flightHighlight.alpha * Math.max(0, 1 - (localP - 0.80) / 0.16);
-          }
-        } else {
-          hlAlpha = item.flightHighlight.alpha * computeDrawHighlightAlpha(localP);
-        }
-        drawCardHighlightFrame(ctx, drawX, drawY, cardSize, {
-          color: item.flightHighlight.color,
-          alpha: hlAlpha,
-          lineWidth: item.flightHighlight.lineWidth,
+  // Layer 4: Spotlight white host frame (#ffffff, solid, full brightness, glides between cards on switch)
+  const preSpot = getTopSpotlight(sample.preState);
+  const postSpot = getTopSpotlight(sample.postState);
+
+  const resolveCardPosForState = (instanceId: number, state: StageState): LiveCardRenderPos | null =>
+    liveCardPos.get(instanceId) ?? findCardZonePos(state, zones, cardSize, instanceId);
+
+  if (isStepComplete) {
+    if (postSpot && postSpot.instanceId !== undefined) {
+      const pos = resolveCardPosForState(postSpot.instanceId, sample.postState);
+      if (pos) {
+        drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
+          color: '#ffffff',
+          alpha: pos.alpha ?? 1,
+          lineWidth: 2.5,
         });
       }
+    }
+  } else if (preSpot && postSpot) {
+    if (preSpot.instanceId === postSpot.instanceId && postSpot.instanceId !== undefined) {
+      const pos = resolveCardPosForState(postSpot.instanceId, sample.postState);
+      if (pos) {
+        drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
+          color: '#ffffff',
+          alpha: pos.alpha ?? 1,
+          lineWidth: 2.5,
+        });
+      }
+    } else if (preSpot.instanceId !== undefined && postSpot.instanceId !== undefined) {
+      const fromPos =
+        findCardZonePos(sample.preState, zones, cardSize, preSpot.instanceId) ??
+        liveCardPos.get(preSpot.instanceId);
+      const toPos =
+        liveCardPos.get(postSpot.instanceId) ??
+        findCardZonePos(sample.postState, zones, cardSize, postSpot.instanceId);
+      if (fromPos && toPos) {
+        drawCardHighlightFrame(ctx, lerp(fromPos.x, toPos.x, t), lerp(fromPos.y, toPos.y, t), cardSize, {
+          color: '#ffffff',
+          alpha: lerp(fromPos.alpha ?? 1, toPos.alpha ?? 1, t),
+          lineWidth: 2.5,
+        });
+      } else {
+        if (fromPos) {
+          drawCardHighlightFrame(ctx, fromPos.x, fromPos.y, cardSize, {
+            color: '#ffffff',
+            alpha: (1 - t) * (fromPos.alpha ?? 1),
+            lineWidth: 2.5,
+          });
+        }
+        if (toPos) {
+          drawCardHighlightFrame(ctx, toPos.x, toPos.y, cardSize, {
+            color: '#ffffff',
+            alpha: t * (toPos.alpha ?? 1),
+            lineWidth: 2.5,
+          });
+        }
+      }
+    }
+  } else {
+    if (preSpot && preSpot.instanceId !== undefined) {
+      const pos = resolveCardPosForState(preSpot.instanceId, sample.preState);
+      if (pos) {
+        drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
+          color: '#ffffff',
+          alpha: (1 - t) * (pos.alpha ?? 1),
+          lineWidth: 2.5,
+        });
+      }
+    }
+    if (postSpot && postSpot.instanceId !== undefined) {
+      const pos = resolveCardPosForState(postSpot.instanceId, sample.postState);
+      if (pos) {
+        drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
+          color: '#ffffff',
+          alpha: t * (pos.alpha ?? 1),
+          lineWidth: 2.5,
+        });
+      }
+    }
+  }
 
+  // Layer 5: Spotlight transfer frame (#9ca3af, dashed, full brightness)
+  for (const { drawX, drawY, hlAlpha } of activeTransferFrames) {
+    drawCardHighlightFrame(ctx, drawX, drawY, cardSize, {
+      color: '#9ca3af',
+      alpha: hlAlpha,
+      lineWidth: 2.5,
+      dashed: true,
+    });
+  }
+  for (const { item, drawX, drawY, hlAlpha } of resolvedTopFrames) {
+    if (item.flightFrameKind === 'spotlight_transfer' && item.flightHighlight) {
+      drawCardHighlightFrame(ctx, drawX, drawY, cardSize, {
+        color: '#9ca3af',
+        alpha: hlAlpha,
+        lineWidth: 2.5,
+        dashed: true,
+      });
+    }
+  }
+
+  // Layer 6: Spotlight execution frame (#ffffff dashed, tracks direct child of stack-top Spotlight, full brightness)
+  const preChildId = preSpot?.activeChildInstanceId;
+  const postChildId = postSpot?.activeChildInstanceId;
+  const isSwitchingSpotNode = Boolean(preSpot && postSpot && preSpot.nodeId !== postSpot.nodeId);
+
+  if (isStepComplete) {
+    if (postChildId !== undefined) {
+      const pos = resolveCardPosForState(postChildId, sample.postState);
+      if (pos) {
+        drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
+          color: '#ffffff',
+          alpha: pos.alpha ?? 1,
+          lineWidth: 2.5,
+          dashed: true,
+        });
+      }
+    }
+  } else if (!isSwitchingSpotNode && preSpot && postSpot) {
+    if (preChildId !== undefined && postChildId !== undefined) {
+      if (preChildId === postChildId) {
+        const pos = resolveCardPosForState(postChildId, sample.postState);
+        if (pos) {
+          drawCardHighlightFrame(ctx, pos.x, pos.y, cardSize, {
+            color: '#ffffff',
+            alpha: pos.alpha ?? 1,
+            lineWidth: 2.5,
+            dashed: true,
+          });
+        }
+      } else {
+        const fromPos =
+          findCardZonePos(sample.preState, zones, cardSize, preChildId) ?? liveCardPos.get(preChildId);
+        const toPos =
+          liveCardPos.get(postChildId) ?? findCardZonePos(sample.postState, zones, cardSize, postChildId);
+        if (fromPos && toPos) {
+          drawCardHighlightFrame(ctx, lerp(fromPos.x, toPos.x, t), lerp(fromPos.y, toPos.y, t), cardSize, {
+            color: '#ffffff',
+            alpha: lerp(fromPos.alpha ?? 1, toPos.alpha ?? 1, t),
+            lineWidth: 2.5,
+            dashed: true,
+          });
+        } else {
+          if (fromPos) {
+            drawCardHighlightFrame(ctx, fromPos.x, fromPos.y, cardSize, {
+              color: '#ffffff',
+              alpha: (1 - t) * (fromPos.alpha ?? 1),
+              lineWidth: 2.5,
+              dashed: true,
+            });
+          }
+          if (toPos) {
+            drawCardHighlightFrame(ctx, toPos.x, toPos.y, cardSize, {
+              color: '#ffffff',
+              alpha: t * (toPos.alpha ?? 1),
+              lineWidth: 2.5,
+              dashed: true,
+            });
+          }
+        }
+      }
+    } else if (postChildId !== undefined) {
+      const toPos = resolveCardPosForState(postChildId, sample.postState);
+      if (toPos) {
+        drawCardHighlightFrame(ctx, toPos.x, toPos.y, cardSize, {
+          color: '#ffffff',
+          alpha: t * (toPos.alpha ?? 1),
+          lineWidth: 2.5,
+          dashed: true,
+        });
+      }
+    } else if (preChildId !== undefined) {
+      const fromPos = resolveCardPosForState(preChildId, sample.preState);
+      if (fromPos) {
+        drawCardHighlightFrame(ctx, fromPos.x, fromPos.y, cardSize, {
+          color: '#ffffff',
+          alpha: (1 - t) * (fromPos.alpha ?? 1),
+          lineWidth: 2.5,
+          dashed: true,
+        });
+      }
+    }
+  } else {
+    // Switching Spotlight node (or entering/exiting Spotlight): do not overlay paused outer child's dashed frame onto the new nested Spotlight card
+    if (preChildId !== undefined && preChildId !== postSpot?.instanceId) {
+      const fromPos = resolveCardPosForState(preChildId, sample.preState);
+      if (fromPos) {
+        drawCardHighlightFrame(ctx, fromPos.x, fromPos.y, cardSize, {
+          color: '#ffffff',
+          alpha: (1 - t) * (fromPos.alpha ?? 1),
+          lineWidth: 2.5,
+          dashed: true,
+        });
+      }
+    }
+    if (postChildId !== undefined && postChildId !== preSpot?.instanceId) {
+      const toPos = resolveCardPosForState(postChildId, sample.postState);
+      if (toPos) {
+        drawCardHighlightFrame(ctx, toPos.x, toPos.y, cardSize, {
+          color: '#ffffff',
+          alpha: t * (toPos.alpha ?? 1),
+          lineWidth: 2.5,
+          dashed: true,
+        });
+      }
+    }
+  }
+
+  // Layer 7: Spotlight draw frame (#38bdf8, dashed, full brightness)
+  for (const { item, drawX, drawY, hlAlpha } of resolvedTopFrames) {
+    if (item.flightFrameKind === 'spotlight_draw' && item.flightHighlight) {
+      drawCardHighlightFrame(ctx, drawX, drawY, cardSize, {
+        color: '#38bdf8',
+        alpha: hlAlpha,
+        lineWidth: 2.5,
+        dashed: true,
+      });
+    }
+  }
+
+  // Layer 8 (Highest): Red rejection frame (#f87171, solid, full brightness) + floating rejection tags
+  for (const { item, drawX, drawY, hlAlpha } of resolvedTopFrames) {
+    if (item.flightFrameKind === 'reject' && item.flightHighlight) {
+      drawCardHighlightFrame(ctx, drawX, drawY, cardSize, {
+        color: item.flightHighlight.color,
+        alpha: hlAlpha,
+        lineWidth: item.flightHighlight.lineWidth,
+        dashed: false,
+      });
+    }
+  }
+  if (!isStepComplete) {
+    for (const { item, localP, drawX, drawY } of activeTopFlights) {
       if (item.rejectReason === 'mana') {
         const tagAlpha = computeEphemeralTagAlpha(localP);
         const settleY = localP > 0.80 ? Math.round(((localP - 0.80) / 0.16) * 4) : 0;
@@ -752,7 +1177,7 @@ function renderDeckHighlightLayers(
     }
   }
 
-  // Layer 4 (Unclipped Top Overlay): Following Spotlight Info Box
+  // Layer 8 (Unclipped Top Overlay): Following Spotlight Info Box
   const resolveSpotAnchor = (spot: SpotlightFrame, stateForLookup: StageState): LiveCardRenderPos => {
     if (spot.instanceId !== undefined) {
       const pos =
@@ -791,6 +1216,29 @@ function renderDeckHighlightLayers(
           1,
           0,
           config,
+        );
+      } else if (preSpot && postSpot) {
+        const isSameCardEnter =
+          preSpot.instanceId !== undefined &&
+          preSpot.instanceId === postSpot.instanceId &&
+          sample.activeOps.some((op) => op.type === 'enter_spotlight');
+        const shakeX = isSameCardEnter
+          ? Math.round(Math.sin(sample.progress * Math.PI * 10) * 14 * (1 - sample.progress * 0.6))
+          : 0;
+        const shakeY = isSameCardEnter
+          ? Math.round(Math.cos(sample.progress * Math.PI * 10) * 2.5 * (1 - sample.progress * 0.7))
+          : 0;
+        drawMorphingSpotlightSwitchBox(
+          ctx,
+          resolveSpotAnchor(preSpot, sample.preState),
+          resolveSpotAnchor(postSpot, sample.postState),
+          cardSize,
+          preSpot,
+          postSpot,
+          t,
+          shakeX,
+          config,
+          shakeY,
         );
       } else {
         if (preSpot) {
@@ -906,6 +1354,7 @@ export function renderDeckFlowModule(
             endP: 1,
             isWrap: false,
             isTopLayer: true,
+            flightFrameKind: 'draw',
             flightHighlight: {
               color: op.highlightColor ?? theme.accentAlwaysCast,
               alpha: 1,
@@ -933,6 +1382,7 @@ export function renderDeckFlowModule(
             endP: 1,
             isWrap: false,
             isTopLayer: toZone === 'hand',
+            flightFrameKind: toZone === 'hand' ? 'draw' : null,
             flightHighlight:
               toZone === 'hand'
                 ? {
@@ -977,6 +1427,8 @@ export function renderDeckFlowModule(
             typeof op.payload.isDraw === 'boolean'
               ? op.payload.isDraw
               : fZone === 'deck' && tZone === 'hand';
+          const isSpotlightDraw = isDrawMove && Boolean(op.payload.spotlightDraw);
+          const isSpotlightTransfer = !isDrawMove && Boolean(op.payload.spotlightTransfer);
           flyingCards.push({
             card,
             srcRect,
@@ -987,13 +1439,35 @@ export function renderDeckFlowModule(
             endP: 1,
             isWrap: Boolean(op.payload.isWrap),
             isTopLayer: isDrawMove,
-            flightHighlight: isDrawMove
+            flightFrameKind: isSpotlightDraw
+              ? 'spotlight_draw'
+              : isSpotlightTransfer
+                ? 'spotlight_transfer'
+                : isDrawMove
+                  ? 'draw'
+                  : null,
+            flightHighlight: isSpotlightDraw
               ? {
                   color: op.highlightColor ?? '#38bdf8',
                   alpha: 1,
                   lineWidth: 2.5,
+                  dashed: true,
                 }
-              : null,
+              : isSpotlightTransfer
+                ? {
+                    color: '#9ca3af',
+                    alpha: 1,
+                    lineWidth: 2.5,
+                    dashed: true,
+                  }
+                : isDrawMove
+                  ? {
+                      color: op.highlightColor ?? '#38bdf8',
+                      alpha: 1,
+                      lineWidth: 2.5,
+                      dashed: false,
+                    }
+                  : null,
             rejectShake: false,
             rejectReason: null,
           });
@@ -1001,6 +1475,7 @@ export function renderDeckFlowModule(
       } else if (op.type === 'bulk_card_transfer') {
         const items = Array.isArray(op.payload.items) ? (op.payload.items as BulkTransferItem[]) : [];
         const stepWrap = Boolean(op.payload.isWrap);
+        const isSpotlightTransfer = Boolean(op.payload.spotlightTransfer);
         const resolvedEntries: Array<{
           item: BulkTransferItem;
           card: CardInstance;
@@ -1033,7 +1508,15 @@ export function renderDeckFlowModule(
               endP,
               isWrap: Boolean(item.isWrap || stepWrap),
               isTopLayer: false,
-              flightHighlight: null,
+              flightFrameKind: isSpotlightTransfer ? 'spotlight_transfer' : null,
+              flightHighlight: isSpotlightTransfer
+                ? {
+                    color: '#9ca3af',
+                    alpha: 1,
+                    lineWidth: 2.5,
+                    dashed: true,
+                  }
+                : null,
               rejectShake: false,
               rejectReason: null,
             });
@@ -1072,6 +1555,7 @@ export function renderDeckFlowModule(
               endP,
               isWrap: false,
               isTopLayer: false,
+              flightFrameKind: null,
               flightHighlight: null,
               rejectShake: false,
               rejectReason: null,
@@ -1096,6 +1580,7 @@ export function renderDeckFlowModule(
             endP,
             isWrap: true,
             isTopLayer: false,
+            flightFrameKind: null,
             flightHighlight: null,
             rejectShake: false,
             rejectReason: null,
@@ -1116,6 +1601,7 @@ export function renderDeckFlowModule(
             endP: 1,
             isWrap: false,
             isTopLayer: true,
+            flightFrameKind: 'reject',
             flightHighlight: {
               color: op.highlightColor ?? '#f87171',
               alpha: 1,
@@ -1274,6 +1760,7 @@ export function renderDeckFlowModule(
       }
 
       // 4. Active non-top-layer flying cards (bulk transfers, discards, reloads)
+      const activeBaseTransferFrames: ResolvedTransferFrame[] = [];
       for (const item of baseFlights) {
         if (sample.progress < item.startP || sample.progress >= item.endP) continue;
         const localP = Math.max(0, Math.min(1, (sample.progress - item.startP) / Math.max(1e-4, item.endP - item.startP)));
@@ -1283,6 +1770,14 @@ export function renderDeckFlowModule(
           flashUsesRed,
           dimAmount: getDim(item.card.instanceId),
         });
+        if (item.flightFrameKind === 'spotlight_transfer' && item.flightHighlight) {
+          activeBaseTransferFrames.push({
+            item,
+            drawX,
+            drawY,
+            hlAlpha: item.flightHighlight.alpha * computeDrawHighlightAlpha(localP),
+          });
+        }
       }
 
       // 4b. Pre-compute live positions for active top-layer flights before rendering highlight layers
@@ -1298,7 +1793,7 @@ export function renderDeckFlowModule(
         activeTopFlights.push({ item, localP, drawX, drawY, flashUsesRed });
       }
 
-      // 5. Render strict Z-ordered highlights: Dim Orange -> Bright Orange Cursor -> Top-layer Cards + Blue/Teal/Red
+      // 5. Render strict 8-layer Z-ordered highlights
       renderDeckHighlightLayers(
         ctx,
         inner,
@@ -1310,6 +1805,7 @@ export function renderDeckFlowModule(
         activeTopFlights,
         sprites,
         overlays,
+        activeBaseTransferFrames,
       );
       return;
     }

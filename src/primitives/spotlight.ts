@@ -163,6 +163,15 @@ export function formatActMicroOp(targetActionId: string): Omit<SpotlightLogEntry
   };
 }
 
+export function formatExitSpotlightLog(): Omit<SpotlightLogEntry, 'id'> {
+  return {
+    category: 'exit',
+    textEn: '■ Exit',
+    textZh: '■ Exit',
+    accentColor: '#f87171',
+  };
+}
+
 export function opEnterSpotlight(params: {
   nodeId: string;
   rowId?: string | null;
@@ -194,6 +203,7 @@ export function opSpotlightIlluminateChild(params: {
   addNodeId?: string;
   removeInstanceId?: number;
   removeNodeId?: string;
+  setActiveChild?: { nodeId?: string; instanceId?: number } | null;
 }): StepAnimationOp {
   return {
     type: 'spotlight_illuminate_child',
@@ -202,6 +212,7 @@ export function opSpotlightIlluminateChild(params: {
       addNodeId: params.addNodeId,
       removeInstanceId: params.removeInstanceId,
       removeNodeId: params.removeNodeId,
+      setActiveChild: params.setActiveChild,
     },
     easing: 'easeInOutCubic',
   };
