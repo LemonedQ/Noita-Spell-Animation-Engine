@@ -9,6 +9,7 @@ import {
   getWorkspaceRoot,
   registerModSpell,
   resolveAssetPaths,
+  resolveSpotlightActionSteps,
   resolveVirtualPath,
   simulateWand,
   SpellType,
@@ -912,5 +913,116 @@ table.insert(actions, {
     expect(cur.actionId).toBe('DIVIDE_2');
     expect(cur.iteration).toBe(5);
     expect(cur.iterationLimited).toBe(true);
+  });
+
+  it('captures fine-grained preMicroOps (stat, extra, projectile triggers, draw/skip, act) and merges folded stepIndices', async () => {
+    // 1. Stat (add/mul/set), shot_effects.recoil_knockback, current_reload_time, extra_entities, triggered projectiles, draw
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 3,
+        manaMax: 1000,
+        capacity: 5,
+        spells: [
+          { id: 'DAMAGE' }, // +damage, +cast delay, +extra_entities (tinyspark_yellow), +recoil_knockback, draw(1)
+          { id: 'CHAINSAW' }, // projectile, fire_rate_wait = 0 (set), spread + 6, current_reload_time - 10
+          { id: 'BULLET_TRIGGER' }, // trigger projectile + recoil_knockback + 23 + draw(1) from trigger
+          { id: 'SPITTER_TIMER' }, // timer projectile + draw(1)
+          { id: 'LIGHT_BULLET' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+
+    const allMicroOps = trace.events.flatMap((e) => e.preMicroOps ?? []);
+
+    // DAMAGE: tinyspark_yellow extra_entities + draw(1) + recoil_knockback
+    expect(
+      allMicroOps.some(
+        (m) => m.kind === 'extra' && m.field === 'extra_entities' && m.entities.includes('tinyspark_yellow'),
+      ),
+    ).toBe(true);
+
+    // CHAINSAW: c.fire_rate_wait = 0 (direct set) + current_reload_time (global)
+    expect(
+      allMicroOps.some(
+        (m) => m.kind === 'stat' && m.scope === 'c' && m.field === 'fire_rate_wait' && m.op === 'set' && m.newValue === 0,
+      ),
+    ).toBe(true);
+    expect(
+      allMicroOps.some(
+        (m) => m.kind === 'stat' && m.scope === 'global' && m.field === 'current_reload_time',
+      ),
+    ).toBe(true);
+
+    // BULLET_TRIGGER: shot_effects.recoil_knockback + projectile triggerType 'trigger'
+    expect(
+      allMicroOps.some(
+        (m) => m.kind === 'stat' && m.scope === 'shot_effects' && m.field === 'recoil_knockback' && m.op === 'add' && m.delta === 23,
+      ),
+    ).toBe(true);
+    const trigProj = trace.events.find(
+      (e) => e.type === 'projectile_add' && String(e.info.entityFilename ?? '').includes('bullet.xml'),
+    );
+    expect(trigProj?.info.triggerType).toBe('trigger');
+
+    // SPITTER_TIMER: projectile triggerType 'timer' with timerFrames
+    const timerProj = trace.events.find(
+      (e) => e.type === 'projectile_add' && String(e.info.entityFilename ?? '').includes('spitter'),
+    );
+    expect(timerProj?.info.triggerType).toBe('timer');
+    expect(Number(timerProj?.info.timerFrames ?? 0)).toBeGreaterThan(0);
+
+    // 2. DIVIDE_3 -> DAMAGE -> LIGHT_BULLET: captures ACT, blocked Draw(1) [SKIP]
+    const divTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 1000,
+        capacity: 3,
+        spells: [{ id: 'DIVIDE_3' }, { id: 'DAMAGE' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+    const divMicroOps = divTrace.events.flatMap((e) => e.preMicroOps ?? []);
+    expect(divMicroOps.some((m) => m.kind === 'act' && m.targetActionId === 'DAMAGE')).toBe(true);
+    expect(divMicroOps.some((m) => m.kind === 'draw' && m.count === 1 && m.skipped === true)).toBe(true);
+
+    // 2b. DIVIDE_3 -> LIGHT_BULLET: all 3 iterations fold into x3, testing once vs all
+    const div3SameTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 1000,
+        capacity: 2,
+        spells: [{ id: 'DIVIDE_3' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+    const onceSteps = resolveSpotlightActionSteps(div3SameTrace.compressedTrees, [
+      { target: '@1/DIVIDE_3/DIV:LIGHT_BULLET', mode: 'once' },
+    ]);
+    const allSteps = resolveSpotlightActionSteps(div3SameTrace.compressedTrees, [
+      { target: '@1/DIVIDE_3/DIV:LIGHT_BULLET', mode: 'all' },
+    ]);
+    expect(onceSteps.size).toBe(1);
+    expect(allSteps.size).toBe(3);
+
+    // 3. Folded subtree recursive stepIndices merge: DIVIDE_2 -> DIVIDE_2 -> LIGHT_BULLET
+    const nestedFoldTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 1000,
+        capacity: 3,
+        spells: [{ id: 'DIVIDE_2' }, { id: 'DIVIDE_2' }, { id: 'LIGHT_BULLET' }],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+    const innerLeafStepsAll = resolveSpotlightActionSteps(nestedFoldTrace.compressedTrees, [
+      { target: '@1/DIVIDE_2/DIVIDE_2/DIV:LIGHT_BULLET', mode: 'all' },
+    ]);
+    // Outer DIVIDE_2 calls inner DIVIDE_2 twice, each calling LIGHT_BULLET twice = 4 invocations total
+    expect(innerLeafStepsAll.size).toBe(4);
   });
 });

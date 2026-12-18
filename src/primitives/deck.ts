@@ -57,6 +57,7 @@ export function opMoveCard(params: MoveCardParams): StepAnimationOp {
       toZone: params.toZone,
       fromIndex: params.fromIndex,
       toIndex: params.toIndex,
+      instanceId: params.instanceId,
       isWrap: params.isWrap ?? false,
       isDraw: params.isDraw ?? (params.fromZone === 'deck' && params.toZone === 'hand'),
     },

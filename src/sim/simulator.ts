@@ -13,6 +13,7 @@ import type {
   SimulationOptions,
   SimulationTrace,
   SpellDefinition,
+  SpellMicroOp,
   SpellType,
   TraceEvent,
   TraceEventType,
@@ -54,6 +55,64 @@ function normalizeCardList(raw: unknown): CardInstance[] {
     type: Number(item.type ?? 0) as SpellType,
     mana: Number(item.mana ?? 10),
   }));
+}
+
+function normalizeMicroOps(raw: unknown): SpellMicroOp[] | undefined {
+  const arr = toJsArray<Record<string, unknown>>(raw);
+  if (arr.length === 0) return undefined;
+  const out: SpellMicroOp[] = [];
+  for (const item of arr) {
+    const kind = String(item.kind ?? '');
+    const ownerNodeId = String(item.ownerNodeId ?? '');
+    const ownerInstanceId = typeof item.ownerInstanceId === 'number' ? item.ownerInstanceId : undefined;
+    if (kind === 'stat') {
+      const scopeRaw = String(item.scope ?? 'c');
+      const scope = scopeRaw === 'shot_effects' || scopeRaw === 'global' ? scopeRaw : 'c';
+      const opRaw = String(item.op ?? 'set');
+      const op = opRaw === 'add' || opRaw === 'mul' ? opRaw : 'set';
+      out.push({
+        kind: 'stat',
+        ownerNodeId,
+        ownerInstanceId,
+        scope,
+        field: String(item.field ?? ''),
+        op,
+        oldValue: item.oldValue,
+        newValue: item.newValue,
+        delta: typeof item.delta === 'number' ? item.delta : undefined,
+        factor: typeof item.factor === 'number' ? item.factor : undefined,
+        castState: item.castState ? normalizeCastState(item.castState) : undefined,
+        reloadTime: typeof item.reloadTime === 'number' ? item.reloadTime : undefined,
+      });
+    } else if (kind === 'extra') {
+      out.push({
+        kind: 'extra',
+        ownerNodeId,
+        ownerInstanceId,
+        field: item.field === 'game_effect_entities' ? 'game_effect_entities' : 'extra_entities',
+        entities: toJsArray<string>(item.entities),
+        castState: item.castState ? normalizeCastState(item.castState) : undefined,
+        reloadTime: typeof item.reloadTime === 'number' ? item.reloadTime : undefined,
+      });
+    } else if (kind === 'draw') {
+      out.push({
+        kind: 'draw',
+        ownerNodeId,
+        ownerInstanceId,
+        count: Number(item.count ?? 0),
+        skipped: Boolean(item.skipped),
+      });
+    } else if (kind === 'act') {
+      out.push({
+        kind: 'act',
+        ownerNodeId,
+        ownerInstanceId,
+        targetActionId: String(item.targetActionId ?? ''),
+        targetInstanceId: typeof item.targetInstanceId === 'number' ? item.targetInstanceId : undefined,
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function normalizeBulkTransferItems(raw: unknown): BulkTransferItem[] {
@@ -146,6 +205,8 @@ function createStepperCoalescer(
         const firstDest = String(firstInfo.dest ?? '');
         const firstWrap = Boolean(firstInfo.isWrap);
         const firstKind = String(firstInfo.transferKind ?? 'spell_skip') as BulkTransferKind;
+        const firstOwnerNodeId = typeof firstInfo.ownerNodeId === 'string' ? firstInfo.ownerNodeId : '';
+        const firstOwnerActionId = typeof firstInfo.ownerActionId === 'string' ? firstInfo.ownerActionId : '';
         const run: Record<string, unknown>[] = [first];
 
         while (true) {
@@ -157,12 +218,14 @@ function createStepperCoalescer(
             break;
           }
           const nxtInfo = (nxt.info && typeof nxt.info === 'object' ? nxt.info : {}) as Record<string, unknown>;
+          const nxtOwnerNodeId = typeof nxtInfo.ownerNodeId === 'string' ? nxtInfo.ownerNodeId : '';
           if (
             Number(nxt.castNumber ?? 1) !== firstCast ||
             String(nxtInfo.source ?? '') !== firstSource ||
             String(nxtInfo.dest ?? '') !== firstDest ||
             Boolean(nxtInfo.isWrap) !== firstWrap ||
-            String(nxtInfo.transferKind ?? '') !== firstKind
+            String(nxtInfo.transferKind ?? '') !== firstKind ||
+            nxtOwnerNodeId !== firstOwnerNodeId
           ) {
             pendingRaw = nxt;
             break;
@@ -202,13 +265,23 @@ function createStepperCoalescer(
           };
         });
 
+        const combinedMicroOps: unknown[] = [];
+        for (const ev of run) {
+          if (ev.preMicroOps) {
+            combinedMicroOps.push(...toJsArray<unknown>(ev.preMicroOps));
+          }
+        }
+
         const merged: Record<string, unknown> = {
           ...last,
           stepIndex: logicalStepIndex,
           type: 'bulk_card_transfer',
+          preMicroOps: combinedMicroOps.length > 0 ? combinedMicroOps : undefined,
           info: {
             transferKind: firstKind,
             isWrap: firstWrap,
+            ownerNodeId: firstOwnerNodeId || undefined,
+            ownerActionId: firstOwnerActionId || undefined,
             items,
           },
         };
@@ -518,6 +591,7 @@ export async function simulateWand(
           rootCastState: raw.rootCastState ? normalizeCastState(raw.rootCastState) : undefined,
           currentBlockIndex: typeof raw.currentBlockIndex === 'number' ? raw.currentBlockIndex : 0,
           activeNodeId: typeof info.nodeId === 'string' ? info.nodeId : undefined,
+          preMicroOps: normalizeMicroOps(raw.preMicroOps),
         };
 
         const compressedRowId = compressor.processEvent(event);
@@ -676,6 +750,7 @@ export async function createStreamingSession(
       rootCastState: raw.rootCastState ? normalizeCastState(raw.rootCastState) : undefined,
       currentBlockIndex: typeof raw.currentBlockIndex === 'number' ? raw.currentBlockIndex : 0,
       activeNodeId: typeof info.nodeId === 'string' ? info.nodeId : undefined,
+      preMicroOps: normalizeMicroOps(raw.preMicroOps),
     };
 
     event.compressedRowId = comp.processEvent(event);

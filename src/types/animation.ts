@@ -85,6 +85,42 @@ export interface TreeFocusCue {
   target: TreeNodeTarget;
 }
 
+export type SpotlightMode = 'once' | 'all';
+
+export type SpotlightNodeSpec =
+  | string
+  | {
+      target: string;
+      mode?: SpotlightMode;
+    };
+
+export type SpotlightLogCategory = 'stat' | 'extra' | 'projectile' | 'draw' | 'act';
+
+export interface SpotlightLogBadge {
+  labelEn: string;
+  labelZh: string;
+  color: string;
+}
+
+export interface SpotlightLogEntry {
+  id: number;
+  category: SpotlightLogCategory;
+  textEn: string;
+  textZh: string;
+  badge?: SpotlightLogBadge;
+  accentColor: string;
+}
+
+export interface SpotlightFrame {
+  nodeId: string;
+  rowId: string | null;
+  instanceId?: number;
+  actionId: string;
+  entries: SpotlightLogEntry[];
+  litChildInstanceIds: number[];
+  litChildNodeIds: string[];
+}
+
 export interface EvalTreeScrollAnchor {
   rowId: string;
   mode: 'center' | 'reveal';
@@ -135,6 +171,7 @@ export interface StageState {
   activeRootGroupId: string | null;
   activeProjectileGroupId: string | null;
   activeCastWait: ActiveCastWait | null;
+  spotlightStack: SpotlightFrame[];
 }
 
 export type StepOpType =
@@ -160,6 +197,10 @@ export type StepOpType =
   | 'focus_tree_node'
   | 'mark_recursion_limit'
   | 'set_compressed_trees'
+  | 'enter_spotlight'
+  | 'spotlight_log'
+  | 'spotlight_illuminate_child'
+  | 'exit_spotlight'
   | 'update_cast_state'
   | 'set_mana'
   | 'trigger_reload'
@@ -225,6 +266,7 @@ export interface CompileOptions {
   layoutOverrides?: Partial<Record<ModuleId, ModuleLayoutOverride>>;
   hooks?: CompileHooks;
   treeFocusCues?: TreeFocusCue[];
+  spotlightNodes?: SpotlightNodeSpec[];
 }
 
 export interface SceneStageApi {
@@ -248,6 +290,7 @@ export interface MoveCardParams {
   toZone: 'deck' | 'hand' | 'discarded' | 'alwaysCast';
   fromIndex: number;
   toIndex?: number;
+  instanceId?: number;
   isWrap?: boolean;
   isDraw?: boolean;
   duration?: number;
@@ -296,6 +339,10 @@ export interface SceneAnimApi {
   activateTreeNode(params: { rowId: string | null; duration?: number }): Promise<void>;
   focusTreeNode(params: { target: TreeNodeTarget; duration?: number }): Promise<void>;
   markRecursionLimit(params: { rowId: string; recursionLevel?: number; duration?: number }): Promise<void>;
+
+  enterSpotlight(params: { nodeId: string; rowId?: string | null; instanceId?: number; actionId: string; duration?: number }): Promise<void>;
+  spotlightLog(params: { entry: Omit<SpotlightLogEntry, 'id'>; duration?: number }): Promise<void>;
+  exitSpotlight(params?: { nodeId?: string; duration?: number }): Promise<void>;
 
   updateCastState(params: { snapshot: CastStateSnapshot; deltas?: CastStateDelta[]; duration?: number }): Promise<void>;
   setMana(params: { mana: number; manaMax?: number; duration?: number }): Promise<void>;

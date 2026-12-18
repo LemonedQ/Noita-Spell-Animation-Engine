@@ -6,6 +6,8 @@ import {
   type RenderConfig,
   type SimulationOptions,
   type SpellSlot,
+  type SpotlightMode,
+  type SpotlightNodeSpec,
   type TreeFocusCue,
   type WandConfig,
 } from '../types/index.js';
@@ -18,6 +20,7 @@ export interface MaeProjectConfig {
   sim: SimulationOptions;
   render: RenderConfig;
   treeFocusCues?: TreeFocusCue[];
+  spotlightNodes?: SpotlightNodeSpec[];
 }
 
 function normalizeSpellSlots(raw: unknown): SpellSlot[] {
@@ -128,7 +131,27 @@ export function parseProjectConfig(rawInput: string | Record<string, unknown>, f
     }
   }
 
-  return { wand, env, mods, sim, render, treeFocusCues };
+  let spotlightNodes: SpotlightNodeSpec[] | undefined;
+  if (Array.isArray(obj.spotlightNodes)) {
+    const parsedSpotlights: SpotlightNodeSpec[] = [];
+    for (const item of obj.spotlightNodes) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed) parsedSpotlights.push({ target: trimmed, mode: 'once' });
+      } else if (item && typeof item === 'object') {
+        const spotObj = item as Record<string, unknown>;
+        if (typeof spotObj.target === 'string' && spotObj.target.trim()) {
+          const mode: SpotlightMode = spotObj.mode === 'all' ? 'all' : 'once';
+          parsedSpotlights.push({ target: spotObj.target.trim(), mode });
+        }
+      }
+    }
+    if (parsedSpotlights.length > 0) {
+      spotlightNodes = parsedSpotlights;
+    }
+  }
+
+  return { wand, env, mods, sim, render, treeFocusCues, spotlightNodes };
 }
 
 export function serializeConfigToJson(config: MaeProjectConfig): string {

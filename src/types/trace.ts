@@ -210,6 +210,53 @@ export type TraceEventType =
   | 'cast_done'
   | 'cast_wait';
 
+export interface SpellStatMicroOp {
+  kind: 'stat';
+  ownerNodeId: string;
+  ownerInstanceId?: number;
+  scope: 'c' | 'shot_effects' | 'global';
+  field: string;
+  op: 'add' | 'mul' | 'set';
+  oldValue?: unknown;
+  newValue: unknown;
+  delta?: number;
+  factor?: number;
+  castState?: CastStateSnapshot;
+  reloadTime?: number;
+}
+
+export interface SpellExtraMicroOp {
+  kind: 'extra';
+  ownerNodeId: string;
+  ownerInstanceId?: number;
+  field: 'extra_entities' | 'game_effect_entities';
+  entities: string[];
+  castState?: CastStateSnapshot;
+  reloadTime?: number;
+}
+
+export interface SpellDrawMicroOp {
+  kind: 'draw';
+  ownerNodeId: string;
+  ownerInstanceId?: number;
+  count: number;
+  skipped: boolean;
+}
+
+export interface SpellActMicroOp {
+  kind: 'act';
+  ownerNodeId: string;
+  ownerInstanceId?: number;
+  targetActionId: string;
+  targetInstanceId?: number;
+}
+
+export type SpellMicroOp =
+  | SpellStatMicroOp
+  | SpellExtraMicroOp
+  | SpellDrawMicroOp
+  | SpellActMicroOp;
+
 export interface TraceEvent {
   stepIndex: number;
   castNumber: number;
@@ -227,6 +274,7 @@ export interface TraceEvent {
   compressedRowId?: string;
   compressedTreesSnapshot?: CompressedTreeNode[];
   projectileGroupsSnapshot?: ProjectileGroup[];
+  preMicroOps?: SpellMicroOp[];
 }
 
 export interface SimulationTrace {

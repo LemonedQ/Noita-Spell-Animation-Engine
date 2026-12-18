@@ -6,6 +6,8 @@ import {
   opConsumeSpellUse,
   opDiscardHand,
   opDrawSpell,
+  opEnterSpotlight,
+  opExitSpotlight,
   opFocusRegion,
   opFocusTreeNode,
   opFoldTreeSubtree,
@@ -23,6 +25,7 @@ import {
   opShowModule,
   opShuffleDeck,
   opSpawnProjectileGroup,
+  opSpotlightLog,
   opTriggerReload,
   opUpdateCastState,
   opUpdateEnvParam,
@@ -222,6 +225,13 @@ export async function buildSceneTimeline(
         p.duration,
       ),
     markRecursionLimit: (p) => makeTask('markRecursionLimit', [opMarkRecursionLimit(p.rowId, p.recursionLevel)], p.duration),
+
+    enterSpotlight: (p) =>
+      makeTask(`enterSpotlight(${p.actionId})`, [opEnterSpotlight(p)], p.duration),
+    spotlightLog: (p) =>
+      makeTask(`spotlightLog(${p.entry.textEn})`, [opSpotlightLog(p.entry)], p.duration),
+    exitSpotlight: (p) =>
+      makeTask('exitSpotlight', [opExitSpotlight({ nodeId: p?.nodeId })], p?.duration),
 
     updateCastState: (p) => makeTask('updateCastState', [opUpdateCastState(p.snapshot, p.deltas)], p.duration),
     setMana: (p) => makeTask('setMana', [opSetMana(p.mana, p.manaMax)], p.duration),

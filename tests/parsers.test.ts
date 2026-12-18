@@ -255,4 +255,23 @@ render:
       'DAMAGE',
     ]);
   });
+
+  it('parses spotlightNodes with string shorthand and explicit once/all mode', () => {
+    const cfg = parseProjectConfig(
+      {
+        wand: {
+          spells: ['DIVIDE_3', 'LIGHT_BULLET'],
+        },
+        spotlightNodes: [
+          'r2',
+          { target: '@1/DIVIDE_3/ACT:LIGHT_BULLET', mode: 'all' },
+        ],
+      },
+      'json',
+    );
+    expect(cfg.spotlightNodes).toEqual([
+      { target: 'r2', mode: 'once' },
+      { target: '@1/DIVIDE_3/ACT:LIGHT_BULLET', mode: 'all' },
+    ]);
+  });
 });

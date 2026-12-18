@@ -45,8 +45,28 @@ import {
   type SimulationOptions,
   type SimulationTrace,
   type SpellDefinition,
+  type SpotlightMode,
+  type SpotlightNodeSpec,
   type WandConfig,
 } from '../types/index.js';
+
+function collectRepeatableOption(val: string, prev: string[]): string[] {
+  return [...prev, val];
+}
+
+function buildCliSpotlightSpecs(opts: Record<string, unknown>): SpotlightNodeSpec[] | undefined {
+  const rawList = Array.isArray(opts.spotlight) ? (opts.spotlight as string[]) : [];
+  if (rawList.length === 0) return undefined;
+  const mode: SpotlightMode = String(opts.spotlightMode ?? 'once').toLowerCase() === 'all' ? 'all' : 'once';
+  const specs: SpotlightNodeSpec[] = [];
+  for (const item of rawList) {
+    for (const part of String(item).split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) specs.push({ target: trimmed, mode });
+    }
+  }
+  return specs.length > 0 ? specs : undefined;
+}
 
 function parseModulesOption(raw?: string): ModuleId[] | undefined {
   if (!raw) return undefined;
@@ -193,6 +213,8 @@ program
   .option('--max-steps <n>', 'Max simulation / step range cap')
   .option('--mode <mode>', 'Simulation mode: bounded | streaming')
   .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
+  .option('--spotlight <target>', 'EvalTree node target to spotlight (rowId or semantic path, repeatable)', collectRepeatableOption, [])
+  .option('--spotlight-mode <mode>', 'Spotlight trigger mode: once | all', 'once')
   .option('--screenshot-step <n>', 'Export single completed integer step as PNG')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
   .option('--noita-dir <dir>', 'Read-only path to Noita installation')
@@ -242,6 +264,8 @@ program
     const trace = await simulateTraceWithMode(cfg.wand, env, simOpts, fromStep, toStep);
 
     const renderCfg = applyRenderFlags(cfg.render, opts);
+    const cliSpotlights = buildCliSpotlightSpecs(opts);
+    const spotlightNodes = [...(cfg.spotlightNodes ?? []), ...(cliSpotlights ?? [])];
     const timeline = await buildSceneTimeline(
       async (ctx) => {
         await compileWandTrace(ctx, trace, {
@@ -250,6 +274,7 @@ program
           speed: renderCfg.speed,
           layoutOverrides: renderCfg.layoutOverrides,
           treeFocusCues: cfg.treeFocusCues,
+          spotlightNodes: spotlightNodes.length > 0 ? spotlightNodes : undefined,
         });
       },
       {
@@ -285,6 +310,8 @@ program
   .option('--speed <n>', 'Speed multiplier')
   .option('--locale <locale>', 'Locale: zh-cn | en')
   .option('--show-ids', 'Include node rowIds in printed compressed tree text')
+  .option('--spotlight <target>', 'EvalTree node target to spotlight (rowId or semantic path, repeatable)', collectRepeatableOption, [])
+  .option('--spotlight-mode <mode>', 'Spotlight trigger mode: once | all', 'once')
   .option('--from-step <n>', 'Start step')
   .option('--to-step <n>', 'End step')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
@@ -326,12 +353,14 @@ program
     }
 
     const renderCfg = applyRenderFlags(createDefaultRenderConfig({ locale }), opts);
+    const spotlightNodes = buildCliSpotlightSpecs(opts);
     const timeline = await buildSceneTimeline(
       async (ctx) => {
         await compileWandTrace(ctx, trace, {
           modules: renderCfg.modules,
           pacing: renderCfg.pacing,
           speed: renderCfg.speed,
+          spotlightNodes,
         });
       },
       {
@@ -364,6 +393,8 @@ program
   .option('--to-step <n>', 'End step')
   .option('--max-steps <n>', 'Max simulation steps')
   .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
+  .option('--spotlight <target>', 'EvalTree node target to spotlight (rowId or semantic path, repeatable)', collectRepeatableOption, [])
+  .option('--spotlight-mode <mode>', 'Spotlight trigger mode: once | all', 'once')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
   .option('--noita-dir <dir>', 'Read-only path to Noita installation')
   .action(async (templateInput: string, opts: Record<string, unknown>) => {
@@ -399,12 +430,14 @@ program
     }
 
     const renderCfg = applyRenderFlags(createDefaultRenderConfig({ locale }), opts);
+    const spotlightNodes = buildCliSpotlightSpecs(opts);
     const timeline = await buildSceneTimeline(
       async (ctx) => {
         await compileWandTrace(ctx, trace, {
           modules: renderCfg.modules,
           pacing: renderCfg.pacing,
           speed: renderCfg.speed,
+          spotlightNodes,
         });
       },
       {
@@ -430,6 +463,8 @@ program
   .option('-n, --casts <n>', 'Maximum number of casts to simulate')
   .option('--max-steps <n>', 'Max simulation steps')
   .option('-u, --unlimited <mode>', 'Unlimited Spells mode: none | normal | all')
+  .option('--spotlight <target>', 'EvalTree node target to spotlight (rowId or semantic path, repeatable)', collectRepeatableOption, [])
+  .option('--spotlight-mode <mode>', 'Spotlight trigger mode: once | all', 'once')
   .option('--data-dir <dir>', 'Read-only path to Noita_beta_data')
   .option('--noita-dir <dir>', 'Read-only path to Noita installation')
   .action(async (input: string, opts: Record<string, unknown>) => {

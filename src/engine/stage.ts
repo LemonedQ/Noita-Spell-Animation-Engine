@@ -12,11 +12,25 @@ import type {
   ModuleId,
   ModuleLayoutOverride,
   ProjectileGroup,
+  SpotlightFrame,
+  SpotlightLogEntry,
   StageState,
   StepAnimationOp,
   TreeNodeTarget,
   WandConfig,
 } from '../types/index.js';
+
+function cloneSpotlightFrames(frames: SpotlightFrame[]): SpotlightFrame[] {
+  return frames.map((f) => ({
+    ...f,
+    entries: f.entries.map((e) => ({
+      ...e,
+      badge: e.badge ? { ...e.badge } : undefined,
+    })),
+    litChildInstanceIds: [...f.litChildInstanceIds],
+    litChildNodeIds: [...f.litChildNodeIds],
+  }));
+}
 
 function cloneCards(cards: CardInstance[]): CardInstance[] {
   return cards.map((c) => ({ ...c }));
@@ -84,6 +98,7 @@ export function createInitialStageState(overrides?: Partial<StageState>): StageS
     activeRootGroupId: overrides?.activeRootGroupId ?? null,
     activeProjectileGroupId: overrides?.activeProjectileGroupId ?? null,
     activeCastWait: overrides?.activeCastWait ? { ...overrides.activeCastWait } : null,
+    spotlightStack: overrides?.spotlightStack ? cloneSpotlightFrames(overrides.spotlightStack) : [],
   };
 }
 
@@ -110,6 +125,7 @@ export function cloneStageState(state: StageState): StageState {
     activeRootGroupId: state.activeRootGroupId,
     activeProjectileGroupId: state.activeProjectileGroupId,
     activeCastWait: state.activeCastWait,
+    spotlightStack: state.spotlightStack,
   });
 }
 
@@ -322,9 +338,13 @@ export function applyStepOpsToState(
       case 'move_card': {
         const fromZone = p.fromZone as 'deck' | 'hand' | 'discarded' | 'alwaysCast';
         const toZone = p.toZone as 'deck' | 'hand' | 'discarded' | 'alwaysCast';
-        const fromIndex = Number(p.fromIndex ?? 0);
+        const instanceId = typeof p.instanceId === 'number' ? p.instanceId : undefined;
         const src = getZoneList(next, fromZone);
         const dst = getZoneList(next, toZone);
+        let fromIndex = instanceId !== undefined ? src.findIndex((c) => c.instanceId === instanceId) : -1;
+        if (fromIndex < 0) {
+          fromIndex = Number(p.fromIndex ?? 0);
+        }
         if (fromIndex >= 0 && fromIndex < src.length) {
           const [card] = src.splice(fromIndex, 1);
           const toIndex = typeof p.toIndex === 'number' ? p.toIndex : dst.length;
@@ -575,6 +595,102 @@ export function applyStepOpsToState(
         }
         break;
       }
+      case 'enter_spotlight': {
+        const rawRowId = typeof p.rowId === 'string' && p.rowId.length > 0 ? p.rowId : null;
+        const resolvedRowId = rawRowId ? resolveTreeNodeTarget(next.compressedTrees, rawRowId) : null;
+        const frame: SpotlightFrame = {
+          nodeId: String(p.nodeId ?? ''),
+          rowId: resolvedRowId ?? rawRowId,
+          instanceId: typeof p.instanceId === 'number' ? p.instanceId : undefined,
+          actionId: String(p.actionId ?? ''),
+          entries: [],
+          litChildInstanceIds: [],
+          litChildNodeIds: [],
+        };
+        next.spotlightStack.push(frame);
+        if (frame.rowId) {
+          const order = collectTreeRowIdsPreorder(next.compressedTrees);
+          next.activeTreeRowId = frame.rowId;
+          next.evalTreeScrollAnchor = {
+            rowId: frame.rowId,
+            mode: 'center',
+            rowIndex: order.indexOf(frame.rowId),
+            lockedRowCount: order.length,
+            prev: null,
+          };
+        }
+        break;
+      }
+      case 'spotlight_log': {
+        const top = next.spotlightStack[next.spotlightStack.length - 1];
+        const rawEntry = p.entry as Omit<SpotlightLogEntry, 'id'> | undefined;
+        if (top && rawEntry) {
+          const nextId = (top.entries[top.entries.length - 1]?.id ?? 0) + 1;
+          top.entries.push({
+            id: nextId,
+            category: rawEntry.category,
+            textEn: rawEntry.textEn,
+            textZh: rawEntry.textZh,
+            badge: rawEntry.badge ? { ...rawEntry.badge } : undefined,
+            accentColor: rawEntry.accentColor,
+          });
+        }
+        break;
+      }
+      case 'spotlight_illuminate_child': {
+        const top = next.spotlightStack[next.spotlightStack.length - 1];
+        if (!top) break;
+        if (typeof p.addInstanceId === 'number' && !top.litChildInstanceIds.includes(p.addInstanceId)) {
+          top.litChildInstanceIds.push(p.addInstanceId);
+        }
+        if (typeof p.addNodeId === 'string' && p.addNodeId && !top.litChildNodeIds.includes(p.addNodeId)) {
+          top.litChildNodeIds.push(p.addNodeId);
+        }
+        if (typeof p.removeInstanceId === 'number') {
+          top.litChildInstanceIds = top.litChildInstanceIds.filter((id) => id !== p.removeInstanceId);
+        }
+        if (typeof p.removeNodeId === 'string' && p.removeNodeId) {
+          top.litChildNodeIds = top.litChildNodeIds.filter((id) => id !== p.removeNodeId);
+        }
+        break;
+      }
+      case 'exit_spotlight': {
+        if (next.spotlightStack.length === 0) break;
+        const targetNodeId = typeof p.nodeId === 'string' && p.nodeId.length > 0 ? p.nodeId : undefined;
+        if (targetNodeId) {
+          let matchIdx = -1;
+          for (let i = next.spotlightStack.length - 1; i >= 0; i--) {
+            if (next.spotlightStack[i].nodeId === targetNodeId) {
+              matchIdx = i;
+              break;
+            }
+          }
+          if (matchIdx >= 0) {
+            next.spotlightStack.splice(matchIdx, 1);
+          } else {
+            next.spotlightStack.pop();
+          }
+        } else {
+          next.spotlightStack.pop();
+        }
+        const resumed = next.spotlightStack[next.spotlightStack.length - 1];
+        if (resumed && resumed.rowId) {
+          const order = collectTreeRowIdsPreorder(next.compressedTrees);
+          const resolved = resolveTreeNodeTarget(next.compressedTrees, resumed.rowId) ?? resumed.rowId;
+          resumed.rowId = resolved;
+          next.activeTreeRowId = resolved;
+          next.evalTreeScrollAnchor = {
+            rowId: resolved,
+            mode: 'center',
+            rowIndex: order.indexOf(resolved),
+            lockedRowCount: order.length,
+            prev: null,
+          };
+        } else {
+          next.activeTreeRowId = null;
+        }
+        break;
+      }
       case 'update_cast_state': {
         const snapshot = p.snapshot as CastStateSnapshot;
         const explicitDeltas = p.deltas as CastStateDelta[] | undefined;
@@ -757,6 +873,7 @@ export function applyStepOpsToState(
         }
         if (p.resetActionStack === true) {
           next.activeActionStack = [];
+          next.spotlightStack = [];
         }
         break;
       }

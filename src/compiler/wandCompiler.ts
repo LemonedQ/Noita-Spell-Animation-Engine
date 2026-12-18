@@ -1,6 +1,13 @@
 import {
+  formatActMicroOp,
+  formatDrawMicroOp,
+  formatExtraMicroOp,
+  formatProjectileLog,
+  formatStatMicroOp,
   opAddAlwaysCast,
   opBulkCardTransfer,
+  opEnterSpotlight,
+  opExitSpotlight,
   opFocusTreeNode,
   opMoveCard,
   opRejectCard,
@@ -8,20 +15,24 @@ import {
   opRemoveDepletedCard,
   opSetMana,
   opShuffleDeck,
+  opSpotlightIlluminateChild,
+  opSpotlightLog,
   opTriggerReload,
   opUpdateCastState,
 } from '../primitives/index.js';
-import { OnlineTreeCompressor } from '../sim/treeCompressor.js';
+import { OnlineTreeCompressor, resolveSpotlightActionSteps } from '../sim/treeCompressor.js';
 import { getPacingStepDuration } from '../engine/stepTimeline.js';
 import type {
   BulkTransferItem,
   BulkTransferKind,
   CardInstance,
+  CastStateSnapshot,
   CompileOptions,
   CompressedTreeNode,
   ProjectileGroup,
   SceneContext,
   SimulationTrace,
+  SpellMicroOp,
   StageState,
   StepAnimationOp,
   TraceEvent,
@@ -489,6 +500,7 @@ export async function compileWandTrace(
   ctx.stage.initDeck(trace.startDeck, trace.alwaysCasts);
 
   const baseDur = getPacingStepDuration(options.pacing ?? 'normal', options.speed ?? 1.0);
+  const subStepDur = Math.max(0.05, baseDur * 0.72);
   const compressor = new OnlineTreeCompressor();
   const alwaysCastLookup = new Map(trace.alwaysCasts.map((c) => [c.instanceId, c]));
   const cuesByStep = new Map<number, TreeFocusCue[]>();
@@ -499,6 +511,60 @@ export async function compileWandTrace(
       cuesByStep.set(cue.step, list);
     }
   }
+  const spotlightTriggers = resolveSpotlightActionSteps(
+    trace.compressedTrees,
+    options.spotlightNodes,
+  );
+
+  interface CompilerLitChild {
+    nodeId?: string;
+    instanceId?: number;
+    transient?: boolean;
+  }
+  interface CompilerSpotlightFrame {
+    nodeId: string;
+    rowId: string | null;
+    instanceId?: number;
+    actionId: string;
+    stackDepth: number;
+    litChildren: CompilerLitChild[];
+  }
+  const evalStack: Array<{ nodeId: string; instanceId?: number; actionId: string }> = [];
+  const activeSpotlights: CompilerSpotlightFrame[] = [];
+
+  const makeSnapshotUpdateOp = (
+    snapshot: CastStateSnapshot,
+    ev: TraceEvent,
+    reloadTime?: number,
+  ): StepAnimationOp => ({
+    ...opUpdateCastState(snapshot),
+    payload: {
+      snapshot,
+      rootSnapshot: ev.rootCastState,
+      blockIndex: ev.currentBlockIndex ?? 0,
+      reloadTime: reloadTime ?? ev.currentReloadTime,
+    },
+  });
+
+  const consumeTransientClearOps = (spot: CompilerSpotlightFrame | undefined): StepAnimationOp[] => {
+    if (!spot) return [];
+    const clearOps: StepAnimationOp[] = [];
+    const remaining: CompilerLitChild[] = [];
+    for (const child of spot.litChildren) {
+      if (child.transient) {
+        clearOps.push(
+          opSpotlightIlluminateChild({
+            removeInstanceId: child.instanceId,
+            removeNodeId: child.nodeId,
+          }),
+        );
+      } else {
+        remaining.push(child);
+      }
+    }
+    spot.litChildren = remaining;
+    return clearOps;
+  };
 
   let prevTreeRowCount = 0;
   for (const ev of trace.events) {
@@ -509,6 +575,118 @@ export async function compileWandTrace(
       await options.hooks.beforeEvent(ev);
     }
 
+    if (ev.type === 'cast_start') {
+      evalStack.length = 0;
+      activeSpotlights.length = 0;
+    }
+
+    const topSpot = activeSpotlights[activeSpotlights.length - 1];
+    let pendingClearOps = consumeTransientClearOps(topSpot);
+
+    const flushMicroOps = async (microOps: SpellMicroOp[] | undefined) => {
+      if (!microOps || microOps.length === 0 || !topSpot) return;
+      for (const mop of microOps) {
+        if (mop.ownerNodeId !== topSpot.nodeId) continue;
+
+        if (mop.kind === 'stat') {
+          const entry = formatStatMicroOp(mop);
+          const subOps: StepAnimationOp[] = [
+            ...pendingClearOps,
+            opSpotlightLog(entry),
+            ...(mop.castState ? [makeSnapshotUpdateOp(mop.castState, ev, mop.reloadTime)] : []),
+          ];
+          pendingClearOps = [];
+          await ctx.emitRawStep(`Spotlight: ${entry.textEn}`, subOps, subStepDur);
+        } else if (mop.kind === 'extra') {
+          for (const entId of mop.entities) {
+            const entry = formatExtraMicroOp(entId);
+            const subOps: StepAnimationOp[] = [
+              ...pendingClearOps,
+              opSpotlightLog(entry),
+              ...(mop.castState ? [makeSnapshotUpdateOp(mop.castState, ev, mop.reloadTime)] : []),
+            ];
+            pendingClearOps = [];
+            await ctx.emitRawStep(`Spotlight: ${entry.textEn}`, subOps, subStepDur);
+          }
+        } else if (mop.kind === 'draw') {
+          const entry = formatDrawMicroOp(mop.count, mop.skipped);
+          const subOps: StepAnimationOp[] = [
+            ...pendingClearOps,
+            opSpotlightLog(entry),
+          ];
+          pendingClearOps = [];
+          await ctx.emitRawStep(`Spotlight: ${entry.textEn}`, subOps, subStepDur);
+        } else if (mop.kind === 'act') {
+          const entry = formatActMicroOp(mop.targetActionId);
+          const subOps: StepAnimationOp[] = [
+            ...pendingClearOps,
+            opSpotlightLog(entry),
+          ];
+          if (mop.targetInstanceId !== undefined) {
+            subOps.push(opSpotlightIlluminateChild({ addInstanceId: mop.targetInstanceId }));
+            topSpot.litChildren.push({ instanceId: mop.targetInstanceId });
+          }
+          pendingClearOps = [];
+          await ctx.emitRawStep(`Spotlight: ${entry.textEn}`, subOps, subStepDur);
+        }
+      }
+    };
+
+    await flushMicroOps(ev.preMicroOps);
+
+    // Uncompress bulk card transfers performed directly by a spotlighted spell (except RESET, which always stays compressed)
+    const shouldUncompressBulk =
+      ev.type === 'bulk_card_transfer' &&
+      topSpot !== undefined &&
+      String(ev.info.ownerNodeId ?? '') === topSpot.nodeId &&
+      topSpot.actionId !== 'RESET' &&
+      String(ev.info.ownerActionId ?? '') !== 'RESET' &&
+      String(ev.info.transferKind ?? '') !== 'reset_discard';
+
+    if (shouldUncompressBulk) {
+      if (!ev.compressedTreesSnapshot) {
+        compressor.processEvent(ev);
+      }
+      const items = Array.isArray(ev.info.items) ? (ev.info.items as BulkTransferItem[]) : [];
+      const isBulkWrap = Boolean(ev.info.isWrap);
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const stepOps: StepAnimationOp[] = [...pendingClearOps];
+        pendingClearOps = [];
+        let itemLabel = `Move ${item.actionId}`;
+
+        if (item.kind === 'move') {
+          itemLabel = `Move ${item.actionId} (${item.source} -> ${item.dest})`;
+          stepOps.push(
+            opMoveCard({
+              fromZone: item.source,
+              toZone: item.dest,
+              fromIndex: item.fromIndex,
+              instanceId: item.instanceId,
+              isWrap: Boolean(item.isWrap || isBulkWrap),
+              isDraw: false,
+            }),
+          );
+        } else if (item.kind === 'remove_always_cast') {
+          itemLabel = `Destroy Always Cast: ${item.actionId}`;
+          stepOps.push(opRemoveAlwaysCast(0, item.instanceId, item.actionId));
+        } else {
+          itemLabel = `Depleted Card Removed: ${item.actionId}`;
+          stepOps.push(opRemoveDepletedCard(0, item.instanceId, item.actionId));
+        }
+
+        if (i === items.length - 1) {
+          stepOps.push(opSetMana(ev.mana));
+        }
+        await ctx.emitRawStep(itemLabel, stepOps, subStepDur, i === items.length - 1 ? ev : undefined);
+      }
+
+      if (options.hooks?.afterEvent) {
+        await options.hooks.afterEvent(ev);
+      }
+      continue;
+    }
+
     const { label, ops, durationFactor, fixedDurationSec } = compileTraceEventToOps(
       ev,
       compressor,
@@ -517,6 +695,131 @@ export async function compileWandTrace(
       prevTreeRowCount,
     );
     prevTreeRowCount = countTreeRows(ev.compressedTreesSnapshot ?? compressor.getRoots());
+    if (pendingClearOps.length > 0) {
+      ops.unshift(...pendingClearOps);
+      pendingClearOps = [];
+    }
+
+    if (ev.type === 'projectile_add' && topSpot && String(ev.info.nodeId ?? '') === topSpot.nodeId) {
+      const entityFilename = String(ev.info.entityFilename ?? '');
+      const trigType = typeof ev.info.triggerType === 'string' ? ev.info.triggerType : undefined;
+      const trigFrames = typeof ev.info.timerFrames === 'number' ? ev.info.timerFrames : undefined;
+      ops.push(opSpotlightLog(formatProjectileLog(entityFilename, trigType, trigFrames)));
+    }
+
+    if (
+      ev.type === 'card_move' &&
+      ev.info.isDraw === true &&
+      topSpot &&
+      evalStack.length === topSpot.stackDepth
+    ) {
+      const drawnId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      if (drawnId !== undefined) {
+        ops.push(opSpotlightIlluminateChild({ addInstanceId: drawnId }));
+        topSpot.litChildren.push({ instanceId: drawnId });
+      }
+    }
+
+    if (
+      (ev.type === 'not_enough_mana' || ev.type === 'no_uses_left') &&
+      topSpot &&
+      evalStack.length === topSpot.stackDepth
+    ) {
+      const rejId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      if (rejId !== undefined) {
+        ops.push(opSpotlightIlluminateChild({ addInstanceId: rejId }));
+        topSpot.litChildren.push({ instanceId: rejId, transient: true });
+      }
+    }
+
+    if (ev.type === 'action_start') {
+      const nodeId = String(ev.info.nodeId ?? '');
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      const actionId = String(ev.info.actionId ?? '');
+      const parentId = typeof ev.info.parentId === 'string' ? ev.info.parentId : undefined;
+      evalStack.push({ nodeId, instanceId, actionId });
+
+      if (topSpot && parentId === topSpot.nodeId) {
+        const existingPending = topSpot.litChildren.find(
+          (c) => !c.nodeId && instanceId !== undefined && c.instanceId === instanceId,
+        );
+        if (existingPending) {
+          existingPending.nodeId = nodeId;
+          ops.push(opSpotlightIlluminateChild({ addNodeId: nodeId, addInstanceId: instanceId }));
+        } else {
+          topSpot.litChildren.push({ nodeId, instanceId });
+          ops.push(opSpotlightIlluminateChild({ addNodeId: nodeId, addInstanceId: instanceId }));
+        }
+      }
+
+      const spotTrigger = spotlightTriggers.get(ev.stepIndex);
+      if (spotTrigger) {
+        const liveRowId = ev.compressedRowId ?? spotTrigger.resolvedRowId;
+        ops.push(
+          opEnterSpotlight({
+            nodeId,
+            rowId: liveRowId,
+            instanceId,
+            actionId,
+          }),
+        );
+        activeSpotlights.push({
+          nodeId,
+          rowId: liveRowId,
+          instanceId,
+          actionId,
+          stackDepth: evalStack.length,
+          litChildren: [],
+        });
+      }
+    } else if (ev.type === 'action_end') {
+      const nodeId = String(ev.info.nodeId ?? '');
+      const instanceId = typeof ev.info.instanceId === 'number' ? ev.info.instanceId : undefined;
+      let stackIdx = -1;
+      for (let i = evalStack.length - 1; i >= 0; i--) {
+        if (evalStack[i].nodeId === nodeId) {
+          stackIdx = i;
+          break;
+        }
+      }
+      if (stackIdx >= 0) {
+        evalStack.splice(stackIdx, 1);
+      } else {
+        evalStack.pop();
+      }
+
+      if (topSpot && nodeId === topSpot.nodeId) {
+        ops.push(opExitSpotlight({ nodeId }));
+        activeSpotlights.pop();
+
+        // If resuming an outer spotlight whose lit child just ended, turn off that child's illumination
+        const resumedSpot = activeSpotlights[activeSpotlights.length - 1];
+        if (resumedSpot) {
+          const litIdx = resumedSpot.litChildren.findIndex((c) => c.nodeId === nodeId);
+          if (litIdx >= 0) {
+            const [removed] = resumedSpot.litChildren.splice(litIdx, 1);
+            ops.push(
+              opSpotlightIlluminateChild({
+                removeNodeId: nodeId,
+                removeInstanceId: removed.instanceId ?? instanceId,
+              }),
+            );
+          }
+        }
+      } else if (topSpot) {
+        const litIdx = topSpot.litChildren.findIndex((c) => c.nodeId === nodeId);
+        if (litIdx >= 0) {
+          const [removed] = topSpot.litChildren.splice(litIdx, 1);
+          ops.push(
+            opSpotlightIlluminateChild({
+              removeNodeId: nodeId,
+              removeInstanceId: removed.instanceId ?? instanceId,
+            }),
+          );
+        }
+      }
+    }
+
     const matchingCues = cuesByStep.get(ev.stepIndex);
     if (matchingCues) {
       for (const cue of matchingCues) {

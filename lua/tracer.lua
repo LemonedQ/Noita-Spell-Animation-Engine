@@ -403,6 +403,8 @@ local function reconcile_zone_diff(tracer, kind_hint)
         isWrap = item.isWrap == true,
         isDraw = is_draw,
         transferKind = tk,
+        ownerNodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+        ownerActionId = tracer.current_node and tracer.current_node.action_id or nil,
       })
     elseif item.kind == "remove_always_cast" then
       tracer.emit("always_cast_remove", {
@@ -439,6 +441,8 @@ local function reconcile_zone_diff(tracer, kind_hint)
     transferKind = transfer_kind,
     isWrap = (transfer_kind == "discarded_to_deck" and tracer.is_wrapping == true),
     items = items,
+    ownerNodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+    ownerActionId = tracer.current_node and tracer.current_node.action_id or nil,
   })
 end
 
@@ -480,6 +484,7 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
       parentId = parent and parent.nodeId or nil,
       actionId = action.id,
       action_id = action.id,
+      instanceId = action.__mae_instance_id,
       castNumber = tracer.cast_number,
       edgeType = edge_type,
       timerFrames = edge_type == "timer" and (tracer.active_shot_timer or tracer.timeout_frames) or nil,
@@ -490,6 +495,16 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
       explanation = tracer.current_explanation,
       pending_shot_edge = tracer.pending_shot_edge,
     }
+
+    if (edge_type == "copy" or edge_type == "divide") and parent ~= nil and parent.nodeId ~= nil and tracer.in_spell_action_body > 0 and not tracer.silent then
+      __raw_table_insert(tracer.pending_micro_ops, {
+        kind = "act",
+        ownerNodeId = parent.nodeId,
+        ownerInstanceId = parent.instanceId,
+        targetActionId = action.id,
+        targetInstanceId = action.__mae_instance_id,
+      })
+    end
 
     tracer.current_node = node
     if is_always_cast and tracer.adding_always_cast then
@@ -524,9 +539,11 @@ function __mae_wrap_action(action, is_always_cast, force_rewrap)
     })
 
     local args = { ... }
+    tracer.in_spell_action_body = tracer.in_spell_action_body + 1
     local ret = action.original_action(recursion_level, iteration, table.unpack(args))
 
     reconcile_zone_diff(tracer)
+    tracer.in_spell_action_body = math.max(0, tracer.in_spell_action_body - 1)
 
     tracer.emit("action_end", {
       nodeId = node_id,
@@ -563,9 +580,16 @@ local __orig_draw_action = draw_action
 local __orig_check_recursion = check_recursion
 local __orig_ConfigGunActionInfo_Init = ConfigGunActionInfo_Init
 local __orig_ConfigGunActionInfo_Copy = ConfigGunActionInfo_Copy
+local __orig_ConfigGunShotEffects_Init = ConfigGunShotEffects_Init
+local __orig_ConfigGunShotEffects_Copy = ConfigGunShotEffects_Copy
+local __orig_add_projectile = add_projectile
+local __orig_add_projectile_trigger_timer = add_projectile_trigger_timer
+local __orig_add_projectile_trigger_hit_world = add_projectile_trigger_hit_world
+local __orig_add_projectile_trigger_death = add_projectile_trigger_death
 
 local __cast_state_list_mt = {
   __concat = function(list, b)
+    local added = {}
     for token in string.gmatch(tostring(b or ""), "[^,]+") do
       local id = extract_extra_entity_id(token)
       if id ~= "" then
@@ -576,8 +600,10 @@ local __cast_state_list_mt = {
           list.__counts[id] = list.__counts[id] + 1
         end
         list.__last_key = id
+        __raw_table_insert(added, id)
       end
     end
+    list.__last_added_entities = added
     return list
   end,
 }
@@ -587,38 +613,324 @@ local function new_cast_state_list()
     __order = {},
     __counts = {},
     __last_key = nil,
+    __last_added_entities = nil,
   }
   setmetatable(list, __cast_state_list_mt)
   return list
 end
 
+local __proxy_backing = setmetatable({}, { __mode = "k" })
+local __proxy_last_read = setmetatable({}, { __mode = "k" })
+
+local __ignored_c_fields = {
+  action_id = true,
+  action_name = true,
+  action_description = true,
+  action_sprite_filename = true,
+  action_unidentified_sprite_filename = true,
+  action_type = true,
+  action_recursive = true,
+  action_spawn_level = true,
+  action_spawn_probability = true,
+  action_spawn_requires_flag = true,
+  action_spawn_manual_unlock = true,
+  action_max_uses = true,
+  custom_xml_file = true,
+  action_ai_never_uses = true,
+  action_never_unlimited = true,
+  action_is_dangerous_blast = true,
+  sound_loop_tag = true,
+  action_mana_drain = true,
+  action_draw_many_count = true,
+  state_shuffled = true,
+  state_cards_drawn = true,
+  state_discarded_action = true,
+  state_destroyed_action = true,
+  sprite = true,
+  projectile_file = true,
+  projectiles = true,
+}
+
+local __multiplicative_c_fields = {
+  speed_multiplier = true,
+  child_speed_multiplier = true,
+  dampening = true,
+  blood_count_multiplier = true,
+}
+
+local function serialize_micro_cast_state(tracer)
+  local prev_sup = tracer.suppress_micro_watch
+  tracer.suppress_micro_watch = true
+  local snap = serialize_cast_state(c, tracer.shot_type, tracer.timeout_frames)
+  tracer.suppress_micro_watch = prev_sup
+  return snap
+end
+
+local function extract_entity_list_from_str(str)
+  local out = {}
+  for token in string.gmatch(tostring(str or ""), "[^,]+") do
+    local id = extract_extra_entity_id(token)
+    if id ~= "" then
+      __raw_table_insert(out, id)
+    end
+  end
+  return out
+end
+
+local function wrap_tracked_table(tbl, scope_name, is_c_scope)
+  if type(tbl) ~= "table" then return tbl end
+  if __proxy_backing[tbl] ~= nil then return tbl end
+
+  local backing = {}
+  local keys = {}
+  for k, v in pairs(tbl) do
+    backing[k] = v
+    __raw_table_insert(keys, k)
+  end
+  for _, k in ipairs(keys) do
+    rawset(tbl, k, nil)
+  end
+  __proxy_backing[tbl] = backing
+
+  setmetatable(tbl, {
+    __index = function(t, k)
+      local tracer = __active_tracer
+      if tracer ~= nil and tracer.in_spell_action_body > 0 and not tracer.suppress_micro_watch and not tracer.silent then
+        __proxy_last_read[t] = k
+      end
+      return backing[k]
+    end,
+    __newindex = function(t, k, v)
+      local old_v = backing[k]
+      local tracer = __active_tracer
+      local tracking = tracer ~= nil and tracer.in_spell_action_body > 0 and not tracer.suppress_micro_watch and not tracer.silent
+
+      if is_c_scope and k == "extra_entities" then
+        if type(v) == "table" and type(v.__last_added_entities) == "table" then
+          local added = v.__last_added_entities
+          v.__last_added_entities = nil
+          backing[k] = v
+          if tracking and #added > 0 and tracer.current_node and tracer.current_node.nodeId then
+            __raw_table_insert(tracer.pending_micro_ops, {
+              kind = "extra",
+              ownerNodeId = tracer.current_node.nodeId,
+              ownerInstanceId = tracer.current_node.instanceId,
+              field = "extra_entities",
+              entities = added,
+              castState = serialize_micro_cast_state(tracer),
+              reloadTime = current_reload_time,
+            })
+          end
+        elseif type(v) == "string" then
+          local list = new_cast_state_list()
+          local added = extract_entity_list_from_str(v)
+          for _, id in ipairs(added) do
+            if list.__counts[id] == nil then
+              __raw_table_insert(list.__order, id)
+              list.__counts[id] = 1
+            else
+              list.__counts[id] = list.__counts[id] + 1
+            end
+            list.__last_key = id
+          end
+          backing[k] = list
+          if tracking and #added > 0 and tracer.current_node and tracer.current_node.nodeId then
+            __raw_table_insert(tracer.pending_micro_ops, {
+              kind = "extra",
+              ownerNodeId = tracer.current_node.nodeId,
+              ownerInstanceId = tracer.current_node.instanceId,
+              field = "extra_entities",
+              entities = added,
+              castState = serialize_micro_cast_state(tracer),
+              reloadTime = current_reload_time,
+            })
+          end
+        else
+          backing[k] = v
+        end
+        __proxy_last_read[t] = nil
+        return
+      end
+
+      if is_c_scope and k == "game_effect_entities" then
+        backing[k] = v
+        if tracking and type(v) == "string" and tracer.current_node and tracer.current_node.nodeId then
+          local old_str = type(old_v) == "string" and old_v or ""
+          local suffix = (#old_str > 0 and string.sub(v, 1, #old_str) == old_str) and string.sub(v, #old_str + 1) or v
+          local added = extract_entity_list_from_str(suffix)
+          if #added > 0 then
+            __raw_table_insert(tracer.pending_micro_ops, {
+              kind = "extra",
+              ownerNodeId = tracer.current_node.nodeId,
+              ownerInstanceId = tracer.current_node.instanceId,
+              field = "game_effect_entities",
+              entities = added,
+              castState = serialize_micro_cast_state(tracer),
+              reloadTime = current_reload_time,
+            })
+          end
+        end
+        __proxy_last_read[t] = nil
+        return
+      end
+
+      backing[k] = v
+      if tracking and tracer.current_node and tracer.current_node.nodeId and (not is_c_scope or not __ignored_c_fields[k]) then
+        local last_k = __proxy_last_read[t]
+        local op_kind = nil
+        local delta = nil
+        local factor = nil
+
+        if last_k ~= k then
+          op_kind = "set"
+        elseif type(v) == "number" and type(old_v) == "number" then
+          if math.abs(v - old_v) > 1e-6 then
+            if is_c_scope and __multiplicative_c_fields[k] and math.abs(old_v) > 1e-6 then
+              op_kind = "mul"
+              factor = v / old_v
+            else
+              op_kind = "add"
+              delta = v - old_v
+            end
+          end
+        elseif v ~= old_v then
+          op_kind = "set"
+        end
+
+        if op_kind ~= nil then
+          __raw_table_insert(tracer.pending_micro_ops, {
+            kind = "stat",
+            ownerNodeId = tracer.current_node.nodeId,
+            ownerInstanceId = tracer.current_node.instanceId,
+            scope = scope_name,
+            field = tostring(k),
+            op = op_kind,
+            oldValue = old_v,
+            newValue = v,
+            delta = delta,
+            factor = factor,
+            castState = serialize_micro_cast_state(tracer),
+            reloadTime = current_reload_time,
+          })
+        end
+      end
+      __proxy_last_read[t] = nil
+    end,
+    __pairs = function()
+      return pairs(backing)
+    end,
+  })
+  return tbl
+end
+
+local function with_suppressed_micro_watch(fn)
+  local tracer = __active_tracer
+  if tracer == nil then
+    return fn()
+  end
+  local prev = tracer.suppress_micro_watch
+  tracer.suppress_micro_watch = true
+  local ok, res = pcall(fn)
+  tracer.suppress_micro_watch = prev
+  if not ok then error(res) end
+  return res
+end
+
 ConfigGunActionInfo_Init = function(value)
-  value.projectiles = {}
-  __orig_ConfigGunActionInfo_Init(value)
-  value.extra_entities = new_cast_state_list()
+  wrap_tracked_table(value, "c", true)
+  with_suppressed_micro_watch(function()
+    value.projectiles = {}
+    __orig_ConfigGunActionInfo_Init(value)
+    value.extra_entities = new_cast_state_list()
+  end)
 end
 
 ConfigGunActionInfo_Copy = function(source, dest)
-  dest.projectiles = copy_list(source.projectiles)
-  __orig_ConfigGunActionInfo_Copy(source, dest)
-  local copied = new_cast_state_list()
-  if type(source.extra_entities) == "table" then
-    if type(source.extra_entities.__order) == "table" and type(source.extra_entities.__counts) == "table" then
-      copied.__order = copy_list(source.extra_entities.__order)
-      copied.__counts = copy_table_shallow(source.extra_entities.__counts)
-      copied.__last_key = source.extra_entities.__last_key
-    else
-      for k, v in pairs(source.extra_entities) do
-        if k ~= "__order" and k ~= "__counts" and k ~= "__last_key" then
-          local id = tostring(k)
-          __raw_table_insert(copied.__order, id)
-          copied.__counts[id] = tonumber(v) or 1
-          copied.__last_key = id
+  wrap_tracked_table(dest, "c", true)
+  with_suppressed_micro_watch(function()
+    dest.projectiles = copy_list(source.projectiles)
+    __orig_ConfigGunActionInfo_Copy(source, dest)
+    local copied = new_cast_state_list()
+    if type(source.extra_entities) == "table" then
+      if type(source.extra_entities.__order) == "table" and type(source.extra_entities.__counts) == "table" then
+        copied.__order = copy_list(source.extra_entities.__order)
+        copied.__counts = copy_table_shallow(source.extra_entities.__counts)
+        copied.__last_key = source.extra_entities.__last_key
+      else
+        for k, v in pairs(source.extra_entities) do
+          if k ~= "__order" and k ~= "__counts" and k ~= "__last_key" and k ~= "__last_added_entities" then
+            local id = tostring(k)
+            __raw_table_insert(copied.__order, id)
+            copied.__counts[id] = tonumber(v) or 1
+            copied.__last_key = id
+          end
         end
       end
     end
+    dest.extra_entities = copied
+  end)
+end
+
+ConfigGunShotEffects_Init = function(value)
+  wrap_tracked_table(value, "shot_effects", false)
+  with_suppressed_micro_watch(function()
+    __orig_ConfigGunShotEffects_Init(value)
+  end)
+end
+
+ConfigGunShotEffects_Copy = function(source, dest)
+  wrap_tracked_table(dest, "shot_effects", false)
+  with_suppressed_micro_watch(function()
+    __orig_ConfigGunShotEffects_Copy(source, dest)
+  end)
+end
+
+add_projectile = function(entity_filename)
+  local tracer = __active_tracer
+  if tracer ~= nil and not tracer.silent then
+    tracer.pending_projectile_trigger = { triggerType = "none" }
   end
-  dest.extra_entities = copied
+  local ret = __orig_add_projectile(entity_filename)
+  if tracer ~= nil then
+    tracer.pending_projectile_trigger = nil
+  end
+  return ret
+end
+
+add_projectile_trigger_timer = function(entity_filename, delay_frames, action_draw_count)
+  local tracer = __active_tracer
+  if tracer ~= nil and not tracer.silent then
+    tracer.pending_projectile_trigger = { triggerType = "timer", timerFrames = delay_frames }
+  end
+  local ret = __orig_add_projectile_trigger_timer(entity_filename, delay_frames, action_draw_count)
+  if tracer ~= nil then
+    tracer.pending_projectile_trigger = nil
+  end
+  return ret
+end
+
+add_projectile_trigger_hit_world = function(entity_filename, action_draw_count)
+  local tracer = __active_tracer
+  if tracer ~= nil and not tracer.silent then
+    tracer.pending_projectile_trigger = { triggerType = "trigger" }
+  end
+  local ret = __orig_add_projectile_trigger_hit_world(entity_filename, action_draw_count)
+  if tracer ~= nil then
+    tracer.pending_projectile_trigger = nil
+  end
+  return ret
+end
+
+add_projectile_trigger_death = function(entity_filename, action_draw_count)
+  local tracer = __active_tracer
+  if tracer ~= nil and not tracer.silent then
+    tracer.pending_projectile_trigger = { triggerType = "death_trigger" }
+  end
+  local ret = __orig_add_projectile_trigger_death(entity_filename, action_draw_count)
+  if tracer ~= nil then
+    tracer.pending_projectile_trigger = nil
+  end
+  return ret
 end
 
 order_deck = function()
@@ -815,6 +1127,16 @@ draw_actions = function(how_many, instant_reload_if_empty)
   if tracer == nil then
     return __orig_draw_actions(how_many, instant_reload_if_empty)
   end
+  if tracer.in_spell_action_body > 0 and not tracer.silent and tracer.current_node and tracer.current_node.nodeId then
+    local skipped = (dont_draw_actions == true) or (playing_permanent_card == true and how_many == 1)
+    __raw_table_insert(tracer.pending_micro_ops, {
+      kind = "draw",
+      ownerNodeId = tracer.current_node.nodeId,
+      ownerInstanceId = tracer.current_node.instanceId,
+      count = how_many or 0,
+      skipped = skipped,
+    })
+  end
   tracer.draw_total = how_many
   tracer.draw_step = 0
   return __orig_draw_actions(how_many, instant_reload_if_empty)
@@ -901,10 +1223,14 @@ local function install_traced_callbacks(tracer)
     if tracer.current_group ~= nil then
       __raw_table_insert(tracer.current_group.projectiles, entity_filename)
     end
+    local trig = tracer.pending_projectile_trigger
+    tracer.pending_projectile_trigger = nil
     tracer.emit("projectile_add", {
       entityFilename = entity_filename,
       groupId = tracer.current_group and tracer.current_group.groupId or nil,
       nodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+      triggerType = trig and trig.triggerType or nil,
+      timerFrames = trig and trig.timerFrames or nil,
     })
   end
 
@@ -1017,6 +1343,8 @@ local function install_traced_callbacks(tracer)
               isWrap = tracer.is_wrapping == true,
               isDraw = is_draw,
               transferKind = classify_move_kind(r.table_name, table_name, is_draw),
+              ownerNodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+              ownerActionId = tracer.current_node and tracer.current_node.action_id or nil,
             })
           end
           matched = true
@@ -1059,6 +1387,8 @@ local function install_traced_callbacks(tracer)
             isWrap = tracer.is_wrapping == true,
             isDraw = is_draw,
             transferKind = classify_move_kind(table_name, r.table_name, is_draw),
+            ownerNodeId = tracer.current_node and tracer.current_node.nodeId or nil,
+            ownerActionId = tracer.current_node and tracer.current_node.action_id or nil,
           })
           matched = true
           return ret
@@ -1077,16 +1407,26 @@ local function install_traced_callbacks(tracer)
       deck = rawget(_G, "deck"),
       hand = rawget(_G, "hand"),
       discarded = rawget(_G, "discarded"),
+      current_reload_time = rawget(_G, "current_reload_time"),
+      __reload_last_read = false,
     }
     rawset(_G, "deck", nil)
     rawset(_G, "hand", nil)
     rawset(_G, "discarded", nil)
+    rawset(_G, "current_reload_time", nil)
     local prev_index = __prev_g_mt and __prev_g_mt.__index or nil
     local prev_newindex = __prev_g_mt and __prev_g_mt.__newindex or nil
     setmetatable(_G, {
       __index = function(t, k)
         if k == "deck" or k == "hand" or k == "discarded" then
           return __zone_store[k]
+        end
+        if k == "current_reload_time" then
+          local active = __active_tracer
+          if active ~= nil and active.in_spell_action_body > 0 and not active.suppress_micro_watch and not active.silent then
+            __zone_store.__reload_last_read = true
+          end
+          return __zone_store.current_reload_time
         end
         if type(prev_index) == "function" then
           return prev_index(t, k)
@@ -1101,6 +1441,52 @@ local function install_traced_callbacks(tracer)
           local active = __active_tracer
           if active ~= nil and not active.suppress_zone_watch and not active.reconciling and not has_cross_zone_duplicates() then
             reconcile_zone_diff(active, active.pending_transfer_kind)
+          end
+          return
+        end
+        if k == "current_reload_time" then
+          local old_v = __zone_store.current_reload_time
+          __zone_store.current_reload_time = v
+          local active = __active_tracer
+          if active ~= nil and active.in_spell_action_body > 0 and not active.suppress_micro_watch and not active.silent and active.current_node and active.current_node.nodeId then
+            local was_read = __zone_store.__reload_last_read == true
+            __zone_store.__reload_last_read = false
+            local op_kind = nil
+            local delta = nil
+            local factor = nil
+            if not was_read then
+              op_kind = "set"
+            elseif type(v) == "number" and type(old_v) == "number" then
+              if math.abs(v - old_v) > 1e-6 then
+                if math.abs(old_v) > 1e-6 and v ~= 0 and math.abs(v / old_v) <= 0.1 then
+                  op_kind = "mul"
+                  factor = v / old_v
+                else
+                  op_kind = "add"
+                  delta = v - old_v
+                end
+              end
+            elseif v ~= old_v then
+              op_kind = "set"
+            end
+            if op_kind ~= nil then
+              __raw_table_insert(active.pending_micro_ops, {
+                kind = "stat",
+                ownerNodeId = active.current_node.nodeId,
+                ownerInstanceId = active.current_node.instanceId,
+                scope = "global",
+                field = "current_reload_time",
+                op = op_kind,
+                oldValue = old_v,
+                newValue = v,
+                delta = delta,
+                factor = factor,
+                castState = serialize_micro_cast_state(active),
+                reloadTime = v,
+              })
+            end
+          else
+            __zone_store.__reload_last_read = false
           end
           return
         end
@@ -1124,6 +1510,7 @@ local function restore_callbacks()
       rawset(_G, "deck", __zone_store.deck)
       rawset(_G, "hand", __zone_store.hand)
       rawset(_G, "discarded", __zone_store.discarded)
+      rawset(_G, "current_reload_time", __zone_store.current_reload_time)
     end
     __g_proxy_installed = false
     __zone_store = nil
@@ -1300,6 +1687,10 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
     suppress_zone_watch = false,
     in_order_deck = false,
     pending_transfer_kind = nil,
+    in_spell_action_body = 0,
+    suppress_micro_watch = false,
+    pending_micro_ops = {},
+    pending_projectile_trigger = nil,
   }
 
   local start_cast_number = 1
@@ -1370,6 +1761,7 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
     tracer.step_index = tracer.step_index + 1
     tracer.committed_zones = snapshot_zones(tracer)
     if tracer.silent then
+      tracer.pending_micro_ops = {}
       coroutine.yield({
         stepIndex = tracer.step_index,
         castNumber = tracer.cast_number,
@@ -1379,6 +1771,13 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
       })
       return
     end
+    local prev_sup = tracer.suppress_micro_watch
+    tracer.suppress_micro_watch = true
+    local cs_snap = serialize_cast_state(c, tracer.shot_type, tracer.timeout_frames)
+    local root_cs_snap = serialize_cast_state(tracer.root_cast_state or c, "root", 0)
+    tracer.suppress_micro_watch = prev_sup
+    local micro_ops = (#tracer.pending_micro_ops > 0) and tracer.pending_micro_ops or nil
+    tracer.pending_micro_ops = {}
     local ev = {
       stepIndex = tracer.step_index,
       castNumber = tracer.cast_number,
@@ -1389,10 +1788,11 @@ function __mae_create_stepper(wand_cfg, env_cfg, checkpoint)
       deck = serialize_cards(deck),
       hand = serialize_cards(hand),
       discarded = serialize_cards(discarded),
-      castState = serialize_cast_state(c, tracer.shot_type, tracer.timeout_frames),
-      rootCastState = serialize_cast_state(tracer.root_cast_state or c, "root", 0),
+      castState = cs_snap,
+      rootCastState = root_cs_snap,
       currentBlockIndex = tracer.current_group and tracer.current_group.blockIndex or 0,
       rootGroups = event_type == "cast_done" and tracer.root_groups or nil,
+      preMicroOps = micro_ops,
       castCheckpoint = extra_checkpoint,
     }
     coroutine.yield(ev)

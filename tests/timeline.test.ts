@@ -20,6 +20,7 @@ import {
   opRemoveAlwaysCast,
   renderFrame,
   renderFullCompressedTree,
+  renderSampleToPngBuffer,
   resolveAssetPaths,
   resolveProjectileIconInfo,
   resolveTreeNodeTarget,
@@ -1996,5 +1997,157 @@ describe('StepTimeline, Atomic Primitives, Modules & Renderer', () => {
     expect(sparkEarly).toBeDefined();
     expect(sparkLate).toBeDefined();
     expect(sparkLate!.y).toBeLessThan(sparkEarly!.y);
+  });
+
+  it('expands Spell Spotlight sub-steps, auto-focuses EvalTree, supports nested pause/resume, illuminates Draw/ACT children, and uncompresses non-RESET bulk moves', async () => {
+    // 1. Nested Spotlight: outer LIGHT_BULLET_TRIGGER + inner DAMAGE (4+ lines scrolling), plus CHAINSAW
+    const trace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        capacity: 4,
+        spells: [
+          { id: 'LIGHT_BULLET_TRIGGER' },
+          { id: 'DAMAGE' },
+          { id: 'HEAVY_SHOT' },
+          { id: 'CHAINSAW' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+
+    // Baseline (no spotlight) stays unchanged
+    const baseTl = await buildSceneTimeline(
+      async (ctx) => {
+        await compileWandTrace(ctx, trace, { pacing: 'normal' });
+      },
+      { pacing: 'normal' },
+    );
+
+    // Spotlight on outer LIGHT_BULLET_TRIGGER and inner HEAVY_SHOT
+    const spotTl = await buildSceneTimeline(
+      async (ctx) => {
+        await compileWandTrace(ctx, trace, {
+          pacing: 'normal',
+          spotlightNodes: [
+            { target: '@1/LIGHT_BULLET_TRIGGER', mode: 'once' },
+            { target: '@1/LIGHT_BULLET_TRIGGER/TRG:DAMAGE/HEAVY_SHOT', mode: 'once' },
+          ],
+        });
+      },
+      { pacing: 'normal' },
+    );
+
+    expect(spotTl.totalSteps).toBeGreaterThan(baseTl.totalSteps);
+
+    const steps = spotTl.getSteps();
+    const enterTriggerIdx = steps.findIndex((s) =>
+      s.ops.some((op) => op.type === 'enter_spotlight' && op.payload.actionId === 'LIGHT_BULLET_TRIGGER'),
+    );
+    const enterHeavyIdx = steps.findIndex((s) =>
+      s.ops.some((op) => op.type === 'enter_spotlight' && op.payload.actionId === 'HEAVY_SHOT'),
+    );
+    const exitHeavyIdx = steps.findIndex((s) =>
+      s.ops.some((op) => op.type === 'exit_spotlight' &&
+        spotTl.getStepCompletedState(s.stepIndex - 1).spotlightStack.at(-1)?.actionId === 'HEAVY_SHOT'),
+    );
+    const exitTriggerIdx = steps.findIndex((s) =>
+      s.ops.some((op) => op.type === 'exit_spotlight' &&
+        spotTl.getStepCompletedState(s.stepIndex - 1).spotlightStack.at(-1)?.actionId === 'LIGHT_BULLET_TRIGGER'),
+    );
+
+    expect(enterTriggerIdx).toBeGreaterThanOrEqual(0);
+    expect(enterHeavyIdx).toBeGreaterThan(enterTriggerIdx);
+    expect(exitHeavyIdx).toBeGreaterThan(enterHeavyIdx);
+    expect(exitTriggerIdx).toBeGreaterThan(exitHeavyIdx);
+
+    // Auto EvalTree focus on enter, nested switch, restore outer, and clear on outermost exit
+    const stateAfterTriggerEnter = spotTl.getStepCompletedState(enterTriggerIdx + 1);
+    expect(stateAfterTriggerEnter.spotlightStack.length).toBe(1);
+    expect(stateAfterTriggerEnter.activeTreeRowId).toBe(stateAfterTriggerEnter.spotlightStack[0].rowId);
+    const outerEntriesBeforeNest = spotTl.getStepCompletedState(enterHeavyIdx).spotlightStack[0].entries;
+    expect(outerEntriesBeforeNest.length).toBeGreaterThanOrEqual(2); // P + light_bullet [TRG], Draw(1)
+
+    // Drawn child DAMAGE stays illuminated in outer spotlight until DAMAGE finishes (or nested HEAVY_SHOT enters)
+    const stateBeforeDamage = spotTl.getStepCompletedState(enterHeavyIdx);
+    expect(stateBeforeDamage.spotlightStack[0].litChildInstanceIds.length).toBeGreaterThanOrEqual(1);
+
+    // Nested HEAVY_SHOT pauses outer LIGHT_BULLET_TRIGGER and switches EvalTree focus
+    const stateInHeavy = spotTl.getStepCompletedState(exitHeavyIdx);
+    expect(stateInHeavy.spotlightStack.length).toBe(2);
+    expect(stateInHeavy.spotlightStack[1].actionId).toBe('HEAVY_SHOT');
+    expect(stateInHeavy.spotlightStack[1].entries.length).toBeGreaterThanOrEqual(4); // triggers 4+ line scroll
+    expect(stateInHeavy.activeTreeRowId).toBe(stateInHeavy.spotlightStack[1].rowId);
+
+    // Exiting HEAVY_SHOT restores outer LIGHT_BULLET_TRIGGER with its previous entries preserved
+    const stateResumedTrigger = spotTl.getStepCompletedState(exitHeavyIdx + 1);
+    expect(stateResumedTrigger.spotlightStack.length).toBe(1);
+    expect(stateResumedTrigger.spotlightStack[0].actionId).toBe('LIGHT_BULLET_TRIGGER');
+    expect(stateResumedTrigger.spotlightStack[0].entries.length).toBe(outerEntriesBeforeNest.length);
+    expect(stateResumedTrigger.activeTreeRowId).toBe(stateResumedTrigger.spotlightStack[0].rowId);
+
+    // Exiting outermost spotlight clears EvalTree focus
+    const stateAfterTriggerExit = spotTl.getStepCompletedState(exitTriggerIdx + 1);
+    expect(stateAfterTriggerExit.spotlightStack.length).toBe(0);
+    expect(stateAfterTriggerExit.activeTreeRowId).toBeNull();
+
+    // Render mid-transition & scrolling frames cleanly to both mock canvas and real PNG buffer
+    const cfg = createDefaultRenderConfig({
+      width: 1280,
+      height: 720,
+      modules: ['deckFlow', 'evalTree', 'evalStack', 'castState'],
+    });
+    const scrollMidSample = spotTl.evaluateStepFrame(exitHeavyIdx, 0.5);
+    const mockCtx = createMockCanvasContext(1280, 720);
+    renderFrame(mockCtx.ctx, scrollMidSample, cfg);
+    expect(mockCtx.fillTexts.some((t) => t.text === 'HEAVY_SHOT')).toBe(true);
+
+    const pngBuf = renderSampleToPngBuffer(scrollMidSample, cfg);
+    expect(pngBuf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    // 2. Spotlight uncompresses multi-card skips for ADD_TRIGGER, but keeps RESET compressed
+    const bulkWandTrace = await simulateWand(
+      {
+        actionsPerRound: 1,
+        manaMax: 500,
+        capacity: 5,
+        spells: [
+          { id: 'ADD_TRIGGER' },
+          { id: 'DAMAGE' },
+          { id: 'DAMAGE' },
+          { id: 'LIGHT_BULLET' },
+          { id: 'RESET' },
+        ],
+      },
+      {},
+      { maxCasts: 1, maxSteps: 200 },
+    );
+
+    const addTrigTl = await buildSceneTimeline(
+      async (ctx) => {
+        await compileWandTrace(ctx, bulkWandTrace, {
+          spotlightNodes: [{ target: '@1/ADD_TRIGGER', mode: 'once' }],
+        });
+      },
+    );
+    const addTrigSingleMoves = addTrigTl.getSteps().filter((s) =>
+      s.ops.some((op) => op.type === 'move_card' && op.payload.fromZone === 'deck' && op.payload.toZone === 'discarded'),
+    );
+    // ADD_TRIGGER skipped DAMAGE, DAMAGE, LIGHT_BULLET -> 3 individual move_card steps!
+    expect(addTrigSingleMoves.length).toBe(3);
+
+    const resetSpotTl = await buildSceneTimeline(
+      async (ctx) => {
+        await compileWandTrace(ctx, bulkWandTrace, {
+          spotlightNodes: [{ target: '@1/RESET', mode: 'once' }],
+        });
+      },
+    );
+    const resetBulkSteps = resetSpotTl.getSteps().filter((s) =>
+      s.ops.some((op) => op.type === 'bulk_card_transfer'),
+    );
+    // RESET remains compressed even under Spotlight!
+    expect(resetBulkSteps.length).toBeGreaterThanOrEqual(1);
   });
 });

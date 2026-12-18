@@ -216,6 +216,7 @@ export function drawSpellCard(
     flashUsesRed?: number;
     showAlwaysCastBadge?: boolean;
     showUsesBadge?: boolean;
+    dimAmount?: number;
   },
 ): void {
   const theme = resolveTheme(config);
@@ -328,6 +329,16 @@ export function drawSpellCard(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, ox + cardPx - bw / 2, oy + cardPx - 6);
+  }
+
+  const dim = options?.dimAmount ?? 0;
+  if (dim > 0.005) {
+    ctx.save();
+    ctx.globalAlpha = baseAlpha * Math.max(0, Math.min(0.85, dim));
+    drawSharpRect(ctx, ox, oy, cardPx, cardPx);
+    ctx.fillStyle = '#080a0f';
+    ctx.fill();
+    ctx.restore();
   }
 
   ctx.restore();

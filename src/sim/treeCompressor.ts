@@ -3,6 +3,8 @@ import type {
   EdgeType,
   Locale,
   SpellDefinition,
+  SpotlightMode,
+  SpotlightNodeSpec,
   TraceEvent,
   TreeNodeTarget,
 } from '../types/index.js';
@@ -38,6 +40,13 @@ function computeSignature(node: CompressedTreeNode): string {
   ].join('|');
 }
 
+function mergeSubtreeStepIndices(target: CompressedTreeNode, source: CompressedTreeNode): void {
+  target.stepIndices.push(...source.stepIndices);
+  const count = Math.min(target.children.length, source.children.length);
+  for (let i = 0; i < count; i++) {
+    mergeSubtreeStepIndices(target.children[i], source.children[i]);
+  }
+}
 export function cloneCompressedTrees(roots: CompressedTreeNode[]): CompressedTreeNode[] {
   const cloneNode = (n: CompressedTreeNode): CompressedTreeNode => ({
     ...n,
@@ -291,7 +300,7 @@ export class OnlineTreeCompressor {
           const prev = siblings[idx - 1];
           if (prev.signature === finished.signature) {
             prev.repeatCount += finished.repeatCount;
-            prev.stepIndices.push(...finished.stepIndices);
+            mergeSubtreeStepIndices(prev, finished);
             siblings.splice(idx, 1);
             return prev.rowId;
           }
@@ -613,4 +622,58 @@ export function resolveTreeNodeTarget(
   visit(roots, []);
 
   return matches[globalNth - 1] ?? null;
+}
+
+export function findTreeNodeByRowId(
+  roots: CompressedTreeNode[],
+  rowId: string,
+): CompressedTreeNode | null {
+  for (const root of roots) {
+    if (root.rowId === rowId) return root;
+    const found = findTreeNodeByRowId(root.children, rowId);
+    if (found) return found;
+  }
+  return null;
+}
+
+export interface ResolvedSpotlightTarget {
+  resolvedRowId: string;
+  mode: SpotlightMode;
+}
+
+/**
+ * Resolves user-configured EvalTree spotlight targets onto the action_start step indices
+ * that should trigger Spotlight mode during compilation.
+ */
+export function resolveSpotlightActionSteps(
+  roots: CompressedTreeNode[],
+  specs?: SpotlightNodeSpec[],
+): Map<number, ResolvedSpotlightTarget> {
+  const stepMap = new Map<number, ResolvedSpotlightTarget>();
+  if (!specs || specs.length === 0 || roots.length === 0) {
+    return stepMap;
+  }
+
+  for (const spec of specs) {
+    const target = typeof spec === 'string' ? spec : spec.target;
+    const mode: SpotlightMode = typeof spec === 'string' ? 'once' : (spec.mode ?? 'once');
+    const resolvedRowId = resolveTreeNodeTarget(roots, target);
+    if (!resolvedRowId) continue;
+
+    const node = findTreeNodeByRowId(roots, resolvedRowId);
+    if (!node || node.edgeType === 'root' || node.stepIndices.length === 0) continue;
+
+    if (mode === 'all') {
+      for (const stepIdx of node.stepIndices) {
+        stepMap.set(stepIdx, { resolvedRowId, mode });
+      }
+    } else {
+      const existing = stepMap.get(node.stepIndices[0]);
+      if (!existing) {
+        stepMap.set(node.stepIndices[0], { resolvedRowId, mode });
+      }
+    }
+  }
+
+  return stepMap;
 }
